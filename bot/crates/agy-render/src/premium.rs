@@ -120,10 +120,10 @@ pub const FALLBACK: &[(&str, &str)] = &[
 ];
 
 static RE_STRIP_TG_EMOJI: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"(?s)<tg-emoji\s+emoji-id=["'][^"']*["']>(.*?)</tg-emoji>"#).ok());
+    LazyLock::new(|| Regex::new(r#"(?s)<tg-emoji\s+emoji-id=["']([0-9]*)["']>(.*?)</tg-emoji>"#).ok());
 
 static RE_STRIP_MD_EMOJI: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(tg://emoji\?id=[0-9]+\)").ok());
+    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(tg://emoji\?id=([0-9]+)\)").ok());
 
 fn lookup_const(table: &[(&'static str, &'static str)], key: &str) -> Option<&'static str> {
     table
@@ -335,19 +335,21 @@ impl PremiumState {
 
     /// True if `md` references at least one custom emoji ID registered in this `PremiumState`.
     pub fn has_known_emoji_in_md(&self, md: &str) -> bool {
-        if !md.contains("tg://emoji?id=") {
-            return false;
-        }
-        let Some(re) = RE_STRIP_MD_EMOJI.as_ref() else {
-            return false;
-        };
-        re.captures_iter(md).any(|caps| {
-            let id = caps.get(0).map_or("", |m| m.as_str());
-            id.rsplit("id=")
-                .next()
-                .and_then(|tail| tail.strip_suffix(')'))
-                .is_some_and(|eid| self.fallback_by_id.contains_key(eid))
-        })
+        let md_hit = md.contains("tg://emoji?id=")
+            && RE_STRIP_MD_EMOJI.as_ref().is_some_and(|re| {
+                re.captures_iter(md).any(|caps| {
+                    caps.get(2)
+                        .is_some_and(|m| self.fallback_by_id.contains_key(m.as_str()))
+                })
+            });
+        let html_hit = md.contains("<tg-emoji")
+            && RE_STRIP_TG_EMOJI.as_ref().is_some_and(|re| {
+                re.captures_iter(md).any(|caps| {
+                    caps.get(1)
+                        .is_some_and(|m| self.fallback_by_id.contains_key(m.as_str()))
+                })
+            });
+        md_hit || html_hit
     }
 
     /// Inline emoji for HTML text: `<tg-emoji>` when active, else plain emoji.
@@ -501,20 +503,22 @@ pub fn strip_custom_emoji(text: &str) -> String {
         return text.to_string();
     };
     re.replace_all(text, |caps: &Captures| {
-        caps.get(1).map_or("", |m| m.as_str()).to_string()
+        caps.get(2).map_or("", |m| m.as_str()).to_string()
     })
     .into_owned()
 }
 
-/// Replace `![alt](tg://emoji?id=12345)` with `alt`.
+/// Replace `![alt](tg://emoji?id=12345)` and `<tg-emoji emoji-id="12345">alt</tg-emoji>` with `alt`.
 pub fn strip_md_custom_emoji(md: &str) -> String {
-    let Some(re) = RE_STRIP_MD_EMOJI.as_ref() else {
-        return md.to_string();
+    let after_md = match RE_STRIP_MD_EMOJI.as_ref() {
+        Some(re) => re
+            .replace_all(md, |caps: &Captures| {
+                caps.get(1).map_or("", |m| m.as_str()).to_string()
+            })
+            .into_owned(),
+        None => md.to_string(),
     };
-    re.replace_all(md, |caps: &Captures| {
-        caps.get(1).map_or("", |m| m.as_str()).to_string()
-    })
-    .into_owned()
+    strip_custom_emoji(&after_md)
 }
 
 /// Strip `icon_custom_emoji_id` from every button in `mk`, prepending fallback emoji if known.
