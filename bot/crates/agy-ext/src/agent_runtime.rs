@@ -52,6 +52,7 @@ use crate::exec_backend::{
 use crate::mcp_client::{global_mcp_pool, redact_secrets_in_text};
 use crate::mcp_config::{get_mcp_server_raw, list_mcp_servers};
 use crate::openhands::{self, EditHistory, TaskTracker};
+use crate::context_vault::{ContextVault, estimate_tokens_fast};
 use crate::pty_manager::{
     kill_session_for_owner, list_sessions, poll_session_for_owner, start_session,
     wait_session_for_owner, write_session_for_owner, StartPtyRequest,
@@ -69,9 +70,13 @@ pub const MAX_FILE_READ_BYTES: usize = 128 * 1024;
 const MAX_SESSION_MESSAGES: usize = 30;
 const MAX_SESSION_BYTES: usize = 120 * 1024;
 const MAX_STORED_MSG_CHARS: usize = 6000;
-/// In-turn context high-watermark before batch-compacting old tool outputs (160 KiB ≈ 40k tokens;
-/// prevents Context Rot while compacting down to a 65% low-watermark to preserve KV-cache prefix hits).
-const MAX_IN_TURN_CONTEXT_BYTES: usize = 160 * 1024;
+/// In-turn context high-watermark before lossless Observation Masking offloads old tool outputs
+/// to the server-side `ContextVault` in agent mode (96 KiB ≈ 24k tokens -> 55% low-watermark
+/// ≈ 13k tokens, keeping `messages[0]` system prompt 100% byte-immutable for KV-cache prefix hits).
+const MAX_IN_TURN_CONTEXT_BYTES: usize = 96 * 1024;
+/// Non-agent chat mode context threshold (160 KiB) so large first-turn chat inputs are preserved
+/// verbatim when the model has no `context_vault` tool to recall offloaded handles.
+const MAX_CHAT_CONTEXT_BYTES: usize = 160 * 1024;
 
 static AGENT_TOOL_OUTPUT_CAP: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(DEFAULT_EARLY_TOOL_OUTPUT_BYTES);
@@ -91,10 +96,46 @@ fn active_tool_output_cap() -> usize {
 /// Smart UTF-8-safe head (70%) + tail (25%) early compaction for heavy tool outputs.
 /// Preserves both top headers/context and bottom errors/summaries while shedding middle noise.
 pub fn compact_tool_output(s: &str, max_bytes: usize) -> String {
+    compact_tool_output_with_vault(s, max_bytes, "tool_output", false, None)
+}
+
+/// Lossless vault-backed early compaction: when `s` exceeds `max_bytes` and a server-side
+/// `ContextVault` is attached, persists the full verbatim output on the server FIRST and
+/// embeds a compact `ctx:<handle>` recall pointer in the head+tail compacted output.
+pub fn compact_tool_output_with_vault(
+    s: &str,
+    max_bytes: usize,
+    label: &str,
+    untrusted: bool,
+    vault: Option<&ContextVault>,
+) -> String {
+    compact_tool_output_with_vault_receipt(s, max_bytes, label, untrusted, vault).0
+}
+
+/// Like [`compact_tool_output_with_vault`], also returning the structured vaulted handle ID
+/// (`Option<String>`) so callers never parse receipt identity out of display text.
+pub fn compact_tool_output_with_vault_receipt(
+    s: &str,
+    max_bytes: usize,
+    label: &str,
+    untrusted: bool,
+    vault: Option<&ContextVault>,
+) -> (String, Option<String>) {
     let cap = max_bytes.max(512);
     if s.len() <= cap {
-        return s.to_string();
+        return (s.to_string(), None);
     }
+    let receipt_opt = vault.and_then(|v| v.store(label, "tool_output", s, untrusted).ok());
+    let receipt_id = receipt_opt.as_ref().map(|r| r.id.clone());
+    let vault_note = receipt_opt
+        .as_ref()
+        .map(|rec| {
+            format!(
+                " | full saved on server -> {} ({}L / ~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
+                rec.id, rec.lines, rec.approx_tokens, rec.id
+            )
+        })
+        .unwrap_or_default();
     let head_budget = (cap * 70) / 100;
     let tail_budget = (cap * 25) / 100;
     let mut head_end = head_budget.min(s.len());
@@ -106,16 +147,17 @@ pub fn compact_tool_output(s: &str, max_bytes: usize) -> String {
         tail_start += 1;
     }
     if tail_start <= head_end {
-        return s.to_string();
+        return (s.to_string(), receipt_id);
     }
     let omitted = tail_start.saturating_sub(head_end);
-    format!(
-        "{}
-... [early-compacted {omitted} bytes of {} bytes] ...
-{}",
-        &s[..head_end],
-        s.len(),
-        &s[tail_start..]
+    (
+        format!(
+            "{}\n... [early-compacted {omitted} bytes of {} bytes{vault_note}] ...\n{}",
+            &s[..head_end],
+            s.len(),
+            &s[tail_start..]
+        ),
+        receipt_id,
     )
 }
 /// Number of most recent tool results preserved verbatim during mid-turn compaction.
@@ -257,6 +299,26 @@ impl AgentTurnConfig {
     }
 }
 
+tokio::task_local! {
+    /// Per-invocation monotonic observation ID so parallel & sequential tool calls attach
+    /// structured early-offload receipts without ever parsing tool output text or colliding on
+    /// repeated model `tool_call_id` values (e.g. `agy_call_0`).
+    static CURRENT_OBS_ID: u64;
+}
+
+/// Out-of-band provenance & structured early-offload receipt tracked per unique `obs_id`
+/// (never sent on the wire).
+#[derive(Debug, Clone, Default)]
+pub struct ToolObsMeta {
+    pub untrusted: bool,
+    pub early_vault_id: Option<String>,
+    pub lossy_truncated: bool,
+}
+
+fn is_untrusted_tool_name(name: &str) -> bool {
+    matches!(name, "web_search" | "fetch_url" | "call_mcp_tool")
+}
+
 /// Per-turn mutable runtime state shared across tool invocations & `execute_code` RPC calls.
 #[derive(Default)]
 pub struct TurnRuntimeState {
@@ -269,6 +331,10 @@ pub struct TurnRuntimeState {
     /// Active contract-first target file path and remaining unfilled `<<<AGY_SLOT:id>>>` markers.
     active_slot_target: Arc<StdMutex<Option<PathBuf>>>,
     open_slots: Arc<StdMutex<HashMap<PathBuf, Vec<String>>>>,
+    /// Server-side zero-bloat ContextVault for lossless tool-output offloading & observation masking.
+    context_vault: Option<Arc<ContextVault>>,
+    /// Per-unique-`obs_id` provenance (untrusted origin) and structured early-offload `ctx:<id>`.
+    obs_meta: Arc<StdMutex<HashMap<u64, ToolObsMeta>>>,
     /// Set once untrusted external content (`web_search`/`fetch_url`) enters this turn (`airlock`).
     tainted: AtomicBool,
     /// Consecutive `CommandGuard` denials (anti-loop breaker).
@@ -283,8 +349,159 @@ impl TurnRuntimeState {
         Self::default()
     }
 
+    pub fn with_vault(vault: Arc<ContextVault>) -> Self {
+        Self {
+            context_vault: Some(vault),
+            ..Self::default()
+        }
+    }
+
+    pub fn context_vault(&self) -> Option<&Arc<ContextVault>> {
+        self.context_vault.as_ref()
+    }
+
+    pub fn compact_output(&self, s: &str, max_bytes: usize, label: &str, untrusted: bool) -> String {
+        let effective_untrusted = untrusted
+            || s.contains("<untrusted_")
+            || s.contains("[external_untrusted_data");
+        if effective_untrusted {
+            self.mark_tainted();
+        }
+        let (out, receipt_id) = compact_tool_output_with_vault_receipt(
+            s,
+            max_bytes,
+            label,
+            effective_untrusted,
+            self.context_vault.as_deref(),
+        );
+        if let Ok(obs_id) = CURRENT_OBS_ID.try_with(|id| *id) {
+            if receipt_id.is_some() || effective_untrusted {
+                if let Ok(mut map) = self.obs_meta.lock() {
+                    let entry = map.entry(obs_id).or_default();
+                    if let Some(id) = receipt_id {
+                        entry.early_vault_id = Some(id);
+                    }
+                    if effective_untrusted {
+                        entry.untrusted = true;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Async variant of [`Self::compact_output`] that moves blocking server-side `ContextVault`
+    /// filesystem I/O onto Tokio's blocking pool so async turn workers never stall on scope locks.
+    pub async fn compact_output_async(
+        &self,
+        s: String,
+        max_bytes: usize,
+        label: &str,
+        untrusted: bool,
+    ) -> String {
+        let effective_untrusted = untrusted
+            || s.contains("<untrusted_")
+            || s.contains("[external_untrusted_data");
+        if effective_untrusted {
+            self.mark_tainted();
+        }
+        let obs_id_opt = CURRENT_OBS_ID.try_with(|id| *id).ok();
+        let (out, receipt_id) = if s.len() > max_bytes && self.context_vault.is_some() {
+            let vault_clone = self.context_vault.clone();
+            let lbl = label.to_string();
+            let s_fallback = s.clone();
+            match tokio::task::spawn_blocking(move || {
+                compact_tool_output_with_vault_receipt(
+                    &s,
+                    max_bytes,
+                    &lbl,
+                    effective_untrusted,
+                    vault_clone.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => compact_tool_output_with_vault_receipt(
+                    &s_fallback,
+                    max_bytes,
+                    label,
+                    effective_untrusted,
+                    None,
+                ),
+            }
+        } else {
+            compact_tool_output_with_vault_receipt(
+                &s,
+                max_bytes,
+                label,
+                effective_untrusted,
+                None,
+            )
+        };
+        if let Some(obs_id) = obs_id_opt {
+            if receipt_id.is_some() || effective_untrusted {
+                if let Ok(mut map) = self.obs_meta.lock() {
+                    let entry = map.entry(obs_id).or_default();
+                    if let Some(id) = receipt_id {
+                        entry.early_vault_id = Some(id);
+                    }
+                    if effective_untrusted {
+                        entry.untrusted = true;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn record_tool_obs_provenance(&self, obs_id: u64, untrusted: bool) {
+        if untrusted {
+            self.mark_tainted();
+        }
+        if let Ok(mut map) = self.obs_meta.lock() {
+            let entry = map.entry(obs_id).or_default();
+            if untrusted {
+                entry.untrusted = true;
+            }
+        }
+    }
+
+    pub fn record_obs_early_vault_id(&self, obs_id: u64, vault_id: String, untrusted: bool) {
+        if untrusted {
+            self.mark_tainted();
+        }
+        if let Ok(mut map) = self.obs_meta.lock() {
+            let entry = map.entry(obs_id).or_default();
+            entry.early_vault_id = Some(vault_id);
+            if untrusted {
+                entry.untrusted = true;
+            }
+        }
+    }
+
+    pub fn record_obs_lossy_truncated(&self, obs_id: u64, untrusted: bool) {
+        if untrusted {
+            self.mark_tainted();
+        }
+        if let Ok(mut map) = self.obs_meta.lock() {
+            let entry = map.entry(obs_id).or_default();
+            entry.lossy_truncated = true;
+            if untrusted {
+                entry.untrusted = true;
+            }
+        }
+    }
+
+    pub fn snapshot_obs_meta(&self) -> HashMap<u64, ToolObsMeta> {
+        self.obs_meta
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
     /// Create an invocation-local turn state that shares persistent tool state
-    /// (`read_baselines`, `edit_history`, `task_tracker`, open slots) while keeping
+    /// (`read_baselines`, `edit_history`, `task_tracker`, open slots, `context_vault`) while keeping
     /// taint and per-invocation counters strictly isolated to the current call.
     pub fn fork_isolated_turn(&self) -> Self {
         Self {
@@ -293,6 +510,8 @@ impl TurnRuntimeState {
             task_tracker: Arc::clone(&self.task_tracker),
             active_slot_target: Arc::clone(&self.active_slot_target),
             open_slots: Arc::clone(&self.open_slots),
+            context_vault: self.context_vault.clone(),
+            obs_meta: Arc::clone(&self.obs_meta),
             tainted: AtomicBool::new(false),
             denial_streak: AtomicUsize::new(0),
             mcp_calls: AtomicUsize::new(0),
@@ -873,9 +1092,69 @@ fn prune_session_messages(messages: &mut Vec<Value>) {
 }
 
 /// Compact older `role == "tool"` messages inside an active multi-step turn when total payload
-/// bytes exceed `budget_bytes`, preserving the system prompt, user turns, and the newest
-/// `PRESERVE_RECENT_TOOL_MSGS` tool responses verbatim.
+/// bytes exceed `budget_bytes`, preserving the system prompt (`messages[0]`), user turns, and
+/// the newest `PRESERVE_RECENT_TOOL_MSGS` tool responses verbatim.
 pub fn compact_in_turn_messages(messages: &mut [Value], budget_bytes: usize) -> usize {
+    compact_in_turn_messages_with_vault(messages, budget_bytes, None)
+}
+
+/// Lossless vault-backed in-turn Observation Masking + emergency 413 fallback:
+/// - Keeps `messages[0]` (`role == "system"`) 100% byte-immutable for KV-cache prefix hits.
+/// - Uses hysteresis (55% low-watermark when vault-backed, 65% when vaultless) so masking runs
+///   in clean batches instead of thrashing KV-cache every step.
+/// - When `vault` is `Some`, offloads full aged tool/user payloads to the server BEFORE replacing
+///   them with tiny (~35-token) `ctx:<handle>` pointer stubs so zero data is ever lost.
+pub fn compact_in_turn_messages_with_vault(
+    messages: &mut [Value],
+    budget_bytes: usize,
+    vault: Option<&ContextVault>,
+) -> usize {
+    let mut scratch_meta = HashMap::new();
+    let mut next_id = 1_000_000u64;
+    compact_in_turn_messages_with_vault_and_meta(
+        messages,
+        budget_bytes,
+        vault,
+        &mut scratch_meta,
+        &mut next_id,
+    )
+}
+
+/// Full vault-backed Observation Masking + emergency 413 fallback with out-of-band provenance,
+/// structured early-handle reuse for BOTH tool and user overflow retries, and pass-wide handle
+/// protection (never evicting an earlier reused or published handle during the same pass).
+pub fn compact_in_turn_messages_with_vault_and_meta(
+    messages: &mut [Value],
+    budget_bytes: usize,
+    vault: Option<&ContextVault>,
+    obs_meta: &mut HashMap<u64, ToolObsMeta>,
+    next_obs_id: &mut u64,
+) -> usize {
+    compact_in_turn_messages_with_vault_and_meta_mode(
+        messages,
+        budget_bytes,
+        vault,
+        obs_meta,
+        next_obs_id,
+        true,
+    )
+}
+
+/// Core compaction implementation with explicit `emergency_overflow` gate:
+/// - `false` (normal turn compaction): masks aged observations & oversized tool outputs only,
+///   preserves all live vault handles referenced in structured message metadata, leaves
+///   observations intact if vault quota is reached, and NEVER shortens the current user prompt.
+/// - `true` (HTTP 413 / context-overflow recovery): additionally trims oversized `user` payloads
+///   while recording `_agy_truncated` / `lossy_truncated` whenever a vault offload fails so
+///   subsequent retries can never mislabel an excerpt as the full artifact.
+pub fn compact_in_turn_messages_with_vault_and_meta_mode(
+    messages: &mut [Value],
+    budget_bytes: usize,
+    vault: Option<&ContextVault>,
+    obs_meta: &mut HashMap<u64, ToolObsMeta>,
+    next_obs_id: &mut u64,
+    emergency_overflow: bool,
+) -> usize {
     let total: usize = messages.iter().map(|m| m.to_string().len()).sum();
     if total <= budget_bytes {
         return 0;
@@ -889,11 +1168,25 @@ pub fn compact_in_turn_messages(messages: &mut [Value], budget_bytes: usize) -> 
 
     let mut compacted = 0usize;
     let mut current_total = total;
-    // Hysteresis low-watermark (65%): compact a full batch once triggered so subsequent steps stay
-    // below `budget_bytes` and preserve KV-cache prefix hits instead of thrashing every turn.
-    let low_watermark = (budget_bytes * 65) / 100;
+    // Seed `protected_ids` with EVERY live handle still referenced by structured message metadata
+    // across earlier passes so a new offload can never evict an artifact the model was told to recall.
+    let mut protected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in messages.iter() {
+        if let Some(vid) = m.get("_agy_vault_id").and_then(Value::as_str) {
+            protected_ids.insert(vid.to_string());
+        }
+        if let Some(oid) = m.get("_agy_obs_id").and_then(Value::as_u64) {
+            if let Some(vid) = obs_meta.get(&oid).and_then(|e| e.early_vault_id.as_ref()) {
+                protected_ids.insert(vid.clone());
+            }
+        }
+    }
+    let low_watermark = if vault.is_some() {
+        (budget_bytes * 55) / 100
+    } else {
+        (budget_bytes * 65) / 100
+    };
 
-    // Pass 1: compact older tool outputs down to low_watermark while keeping newest PRESERVE_RECENT_TOOL_MSGS intact.
     if tool_indices.len() > PRESERVE_RECENT_TOOL_MSGS {
         let compact_upto = tool_indices.len() - PRESERVE_RECENT_TOOL_MSGS;
         for &idx in &tool_indices[..compact_upto] {
@@ -903,29 +1196,101 @@ pub fn compact_in_turn_messages(messages: &mut [Value], budget_bytes: usize) -> 
             let Some(content) = messages[idx].get("content").and_then(Value::as_str) else {
                 continue;
             };
-            if content.len() <= 1000 {
+            if content.len() <= 1000 || content.starts_with("[masked -> ctx:") {
                 continue;
             }
+            let already_lossy = messages[idx]
+                .get("_agy_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || messages[idx]
+                    .get("_agy_obs_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|oid| obs_meta.get(&oid))
+                    .is_some_and(|m| m.lossy_truncated);
+            if already_lossy && vault.is_some() {
+                continue; // never vault-label a previously truncated excerpt as lossless
+            }
             let orig_len = content.len();
-            let head: String = content.chars().take(400).collect();
-            let total_chars = content.chars().count();
-            let tail: String = content
-                .chars()
-                .skip(total_chars.saturating_sub(400))
-                .collect();
-            let summary = format!(
-                "{head}\n... [compacted older tool output: {orig_len} bytes] ...\n{tail}"
-            );
-            let saved = orig_len.saturating_sub(summary.len());
-            messages[idx]["content"] = Value::String(summary);
+            let mut stored_handle: Option<String> = None;
+            let replacement = if let Some(v) = vault {
+                let tool_lbl = messages[idx]
+                    .get("name")
+                    .or_else(|| messages[idx].get("tool_call_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool_output")
+                    .to_string();
+                let obs_id_opt = messages[idx].get("_agy_obs_id").and_then(Value::as_u64);
+                let meta_entry = obs_id_opt.and_then(|oid| obs_meta.get(&oid));
+                let tool_name = messages[idx].get("name").and_then(Value::as_str).unwrap_or("");
+                let untrusted = meta_entry.is_some_and(|m| m.untrusted)
+                    || is_untrusted_tool_name(tool_name)
+                    || content.contains("<untrusted_")
+                    || content.contains("[external_untrusted_data");
+                let early_id = meta_entry.and_then(|m| m.early_vault_id.clone());
+                if let Some(eid) = early_id.as_deref() {
+                    let resolved = if untrusted {
+                        v.mark_untrusted(eid).ok().flatten()
+                    } else {
+                        v.get_meta(eid).ok().flatten()
+                    };
+                    let Some(meta) = resolved else {
+                        continue;
+                    };
+                    protected_ids.insert(meta.id.clone());
+                    stored_handle = Some(meta.id.clone());
+                    let rec = ContextVault::receipt_from_meta(&meta);
+                    ContextVault::format_masked_stub(&rec, &tool_lbl)
+                } else {
+                    match v.store_preserving(
+                        &tool_lbl,
+                        "tool_observation",
+                        content,
+                        untrusted,
+                        &protected_ids,
+                    ) {
+                        Ok(rec) => {
+                            protected_ids.insert(rec.id.clone());
+                            stored_handle = Some(rec.id.clone());
+                            ContextVault::format_masked_stub(&rec, &tool_lbl)
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            } else {
+                let head: String = content.chars().take(400).collect();
+                let total_chars = content.chars().count();
+                let tail: String = content
+                    .chars()
+                    .skip(total_chars.saturating_sub(400))
+                    .collect();
+                format!(
+                    "{head}\n... [compacted older tool output: {orig_len} bytes] ...\n{tail}"
+                )
+            };
+            let saved = orig_len.saturating_sub(replacement.len());
+            messages[idx]["content"] = Value::String(replacement);
+            if let Some(hid) = stored_handle {
+                if let Some(obj) = messages[idx].as_object_mut() {
+                    obj.insert("_agy_vault_id".to_string(), Value::String(hid));
+                }
+            }
             current_total = current_total.saturating_sub(saved);
             compacted += 1;
         }
     }
 
-    // Pass 2 (emergency 413 / single-turn overflow): if STILL over budget, trim oversized `tool`
-    // payloads first, and only trim `user` payloads if `tool` trimming alone wasn't enough.
-    for target_role in ["tool", "user"] {
+    // Pass 2: trim oversized `tool` payloads, and ONLY in emergency 413 / overflow recovery
+    // (`emergency_overflow == true`) also trim oversized `user` payloads. In normal compaction
+    // (`!emergency_overflow`), the current user prompt is NEVER shortened and a tool observation
+    // whose vault store fails is left intact rather than silently truncated.
+    let target_roles: &[&str] = if emergency_overflow {
+        &["tool", "user"]
+    } else {
+        &["tool"]
+    };
+
+    for &target_role in target_roles {
         if current_total <= budget_bytes {
             break;
         }
@@ -940,10 +1305,116 @@ pub fn compact_in_turn_messages(messages: &mut [Value], budget_bytes: usize) -> 
             let Some(content) = messages[idx].get("content").and_then(Value::as_str) else {
                 continue;
             };
-            if content.len() <= 4_000 {
+            if content.len() <= 4_000 || content.starts_with("[masked -> ctx:") {
                 continue;
             }
             let orig_len = content.len();
+            let obs_id_opt = messages[idx].get("_agy_obs_id").and_then(Value::as_u64);
+            let meta_entry = obs_id_opt.and_then(|oid| obs_meta.get(&oid));
+            let already_lossy = messages[idx]
+                .get("_agy_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || meta_entry.is_some_and(|m| m.lossy_truncated);
+            let tool_name = messages[idx].get("name").and_then(Value::as_str).unwrap_or("");
+            let untrusted = meta_entry.is_some_and(|m| m.untrusted)
+                || (role == "tool" && is_untrusted_tool_name(tool_name))
+                || content.contains("<untrusted_")
+                || content.contains("[external_untrusted_data");
+            let early_id = meta_entry.and_then(|m| m.early_vault_id.clone());
+
+            let mut assign_fresh_obs_id: Option<u64> = None;
+            let mut stored_handle: Option<String> = None;
+            let mut mark_lossy = already_lossy;
+            let vault_ptr = if already_lossy {
+                if !emergency_overflow {
+                    continue;
+                }
+                " | original NOT saved to vault (lossy emergency excerpt)".to_string()
+            } else {
+                match (vault, early_id.as_deref()) {
+                    (Some(v), Some(eid)) => {
+                        let resolved = if untrusted {
+                            v.mark_untrusted(eid).ok().flatten()
+                        } else {
+                            v.get_meta(eid).ok().flatten()
+                        };
+                        match resolved {
+                            Some(meta) => {
+                                protected_ids.insert(meta.id.clone());
+                                stored_handle = Some(meta.id.clone());
+                                let rec = ContextVault::receipt_from_meta(&meta);
+                                format!(
+                                    " | full saved on server -> {} (~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
+                                    rec.id, rec.approx_tokens, rec.id
+                                )
+                            }
+                            None => {
+                                if !emergency_overflow {
+                                    continue;
+                                }
+                                mark_lossy = true;
+                                " | original full artifact no longer in vault; keeping shortened excerpt".to_string()
+                            }
+                        }
+                    }
+                    (Some(v), None) => match v.store_preserving(
+                        role,
+                        "overflow_payload",
+                        content,
+                        untrusted,
+                        &protected_ids,
+                    ) {
+                        Ok(rec) => {
+                            protected_ids.insert(rec.id.clone());
+                            stored_handle = Some(rec.id.clone());
+                            let assigned_id = if let Some(oid) = obs_id_opt {
+                                oid
+                            } else {
+                                let fresh = *next_obs_id;
+                                *next_obs_id = next_obs_id.wrapping_add(1).max(1);
+                                assign_fresh_obs_id = Some(fresh);
+                                fresh
+                            };
+                            let ent = obs_meta.entry(assigned_id).or_default();
+                            ent.early_vault_id = Some(rec.id.clone());
+                            if untrusted {
+                                ent.untrusted = true;
+                            }
+                            format!(
+                                " | full saved on server -> {} (~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
+                                rec.id, rec.approx_tokens, rec.id
+                            )
+                        }
+                        Err(_) => {
+                            if !emergency_overflow {
+                                // Normal compaction never silently discards an observation that
+                                // cannot be stored in the vault; keep it intact until 413 recovery.
+                                continue;
+                            }
+                            mark_lossy = true;
+                            let assigned_id = if let Some(oid) = obs_id_opt {
+                                oid
+                            } else {
+                                let fresh = *next_obs_id;
+                                *next_obs_id = next_obs_id.wrapping_add(1).max(1);
+                                assign_fresh_obs_id = Some(fresh);
+                                fresh
+                            };
+                            let ent = obs_meta.entry(assigned_id).or_default();
+                            ent.lossy_truncated = true;
+                            if untrusted {
+                                ent.untrusted = true;
+                            }
+                            " | original NOT saved to vault (lossy emergency excerpt)".to_string()
+                        }
+                    },
+                    (None, _) => {
+                        mark_lossy = true;
+                        String::new()
+                    }
+                }
+            };
             let keep_each = if budget_bytes <= 20_000 { 800 } else { 1_800 };
             let head: String = content.chars().take(keep_each).collect();
             let total_chars = content.chars().count();
@@ -952,10 +1423,21 @@ pub fn compact_in_turn_messages(messages: &mut [Value], budget_bytes: usize) -> 
                 .skip(total_chars.saturating_sub(keep_each))
                 .collect();
             let summary = format!(
-                "{head}\n... [compacted oversized {role} payload from {orig_len} bytes to fit context limit] ...\n{tail}"
+                "{head}\n... [compacted oversized {role} payload from {orig_len} bytes to fit context limit{vault_ptr}] ...\n{tail}"
             );
             let saved = orig_len.saturating_sub(summary.len());
             messages[idx]["content"] = Value::String(summary);
+            if let Some(obj) = messages[idx].as_object_mut() {
+                if let Some(fresh) = assign_fresh_obs_id {
+                    obj.insert("_agy_obs_id".to_string(), json!(fresh));
+                }
+                if let Some(hid) = stored_handle {
+                    obj.insert("_agy_vault_id".to_string(), Value::String(hid));
+                }
+                if mark_lossy {
+                    obj.insert("_agy_truncated".to_string(), Value::Bool(true));
+                }
+            }
             current_total = current_total.saturating_sub(saved);
             compacted += 1;
         }
@@ -2145,6 +2627,32 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
         json!({
             "type": "function",
             "function": {
+                "name": "context_vault",
+                "description": "Server-side zero-bloat ContextVault for recalling, searching, listing, or storing heavy outputs offloaded to ctx:<handle> stubs (0 extra context bloat).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["read", "search", "list", "store", "stats"], "description": "Vault operation" },
+                        "id": { "type": "string", "description": "Context handle (ctx:<12-hex>) for read or scoped search" },
+                        "query": { "type": "string", "description": "Substring or regex query for action='search'" },
+                        "regex": { "type": "boolean", "description": "Treat query as regex (default false)" },
+                        "start_line": { "type": "integer", "description": "1-based start line for action='read' (default 1)" },
+                        "end_line": { "type": "integer", "description": "1-based inclusive end line for action='read'" },
+                        "char_offset": { "type": "integer", "description": "0-based char offset within start_line for continuing a clipped long line (default 0)" },
+                        "max_chars": { "type": "integer", "description": "Maximum characters to return (default 4000, max 16000)" },
+                        "context_lines": { "type": "integer", "description": "Context lines around search hits (0-3, default 1)" },
+                        "max_matches": { "type": "integer", "description": "Max search matches (1-50, default 20)" },
+                        "content": { "type": "string", "description": "Text payload to offload when action='store'" },
+                        "label": { "type": "string", "description": "Short label when action='store'" },
+                        "limit": { "type": "integer", "description": "Max items for action='list' (default 25)" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "finish",
                 "description": "Explicitly signal task completion (or honest blocker) with the final verified summary for the user.",
                 "parameters": {
@@ -2660,6 +3168,15 @@ pub fn is_parallel_safe_call(name: &str, args: &Value) -> bool {
             .and_then(Value::as_str)
             .map(|s| s.trim().is_empty())
             .unwrap_or(true),
+        "context_vault" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "read" | "search" | "list" | "stats"
+                )
+            }),
         _ => false,
     }
 }
@@ -2757,7 +3274,7 @@ pub async fn execute_agent_tool_with_state(
         {
             state.clear_dirty();
         }
-        return compact_tool_output(&out, active_tool_output_cap());
+        return state.compact_output_async(out, active_tool_output_cap(), "execute_code", state.is_tainted()).await;
     }
 
     execute_core_agent_tool(name, args, cfg, state).await
@@ -3039,7 +3556,7 @@ async fn execute_core_agent_tool(
             if outcome.exit_code == Some(0) && is_verification_command(&cmd_str) {
                 state.clear_dirty();
             }
-            compact_tool_output(&outcome.format_for_agent(), active_tool_output_cap())
+            state.compact_output_async(outcome.format_for_agent(), active_tool_output_cap(), "run_command", state.is_tainted()).await
         }
 
         "process_manage" => {
@@ -3209,7 +3726,7 @@ async fn execute_core_agent_tool(
             let sections = futures_util::future::join_all(futs).await;
             let joined = sections.join("\n\n");
             let cap = active_tool_output_cap().clamp(24 * 1024, 48 * 1024);
-            compact_tool_output(&redact_secrets_in_text(&joined), cap)
+            state.compact_output_async(redact_secrets_in_text(&joined), cap, "batch_read", false).await
         }
 
         "multi_edit" => {
@@ -4790,12 +5307,59 @@ async fn execute_core_agent_tool(
                 Ok(res) => {
                     if res.passed {
                         state.clear_dirty();
-                        format!("[status: ok] all verification checks passed\n{}", compact_tool_output(&res.errors_md, active_tool_output_cap()))
+                        format!("[status: ok] all verification checks passed\n{}", state.compact_output_async(res.errors_md, active_tool_output_cap(), "verify_project", false).await)
                     } else {
-                        format!("[status: error] verification failed | next: fix errors in errors.md and re-run verify_project\n{}", compact_tool_output(&res.errors_md, active_tool_output_cap()))
+                        format!("[status: error] verification failed | next: fix errors in errors.md and re-run verify_project\n{}", state.compact_output_async(res.errors_md, active_tool_output_cap(), "verify_project", false).await)
                     }
                 }
                 Err(e) => format!("[status: error] verifying project: {e}"),
+            }
+        }
+
+        "context_vault" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if action == "evict" {
+                return "Error: action 'evict' is managed by server lifecycle; use read|search|list|store|stats.".to_string();
+            }
+            let vault_arc: Arc<ContextVault> = if let Some(v) = state.context_vault() {
+                Arc::clone(v)
+            } else {
+                let scope = cfg.session_key.as_deref().unwrap_or("ephemeral");
+                Arc::new(ContextVault::open(&cfg.state_dir, scope))
+            };
+            let mut effective_args = args.clone();
+            if action == "store" && state.is_tainted() {
+                if let Some(obj) = effective_args.as_object_mut() {
+                    obj.insert("untrusted".to_string(), json!(true));
+                }
+            }
+            let res = tokio::task::spawn_blocking(move || vault_arc.handle_tool_call(&effective_args))
+                .await
+                .map_err(|e| format!("context_vault worker failed: {e}"))
+                .and_then(|r| r);
+            match res {
+                Ok(val) => {
+                    let has_untrusted_item = val
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|it| it.get("untrusted").and_then(Value::as_bool) == Some(true))
+                        });
+                    if val.get("untrusted").and_then(Value::as_bool) == Some(true)
+                        || val.get("any_untrusted").and_then(Value::as_bool) == Some(true)
+                        || has_untrusted_item
+                    {
+                        state.mark_tainted();
+                    }
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                }
+                Err(e) => format!("Error: {e}"),
             }
         }
 
@@ -5601,6 +6165,7 @@ fn is_known_agent_tool_name(name: &str) -> bool {
             | "md_to_code"
             | "verify_project"
             | "inspect_image"
+            | "context_vault"
             | "think"
             | "finish"
     )
@@ -8396,7 +8961,28 @@ pub async fn run_openai_agent_turn(
         messages.push(json!({ "role": "user", "content": user_prompt }));
     }
 
-    let turn_state = Arc::new(TurnRuntimeState::new());
+    static EPHEMERAL_VAULT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let persistent_scope = cfg
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_ephemeral_vault = persistent_scope.is_none();
+    let vault_scope = persistent_scope.unwrap_or_else(|| {
+        format!(
+            "ephemeral_{}_{}",
+            std::process::id(),
+            EPHEMERAL_VAULT_SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    let turn_vault = Arc::new(if is_ephemeral_vault {
+        ContextVault::open_ephemeral(&cfg.state_dir, &vault_scope)
+    } else {
+        ContextVault::open(&cfg.state_dir, &vault_scope)
+    });
+    let turn_state = Arc::new(TurnRuntimeState::with_vault(turn_vault));
+    let mut next_obs_id: u64 = 1;
     let mut loop_guard = LoopGuard::default();
 
     let mut progress = Progress {
@@ -8442,10 +9028,49 @@ pub async fn run_openai_agent_turn(
             progress.partial.clear();
         }
 
-        // OpenHands Context Condenser: compact old tool outputs & preserve active task plan + modified files
-        let compacted = compact_in_turn_messages(&mut messages, MAX_IN_TURN_CONTEXT_BYTES);
+        // Lossless ContextVault Observation Masking + OpenHands Context Condenser:
+        let obs_meta_snap = turn_state.snapshot_obs_meta();
+        let (comp_budget, comp_vault_arc) = if cfg.agent_mode {
+            (MAX_IN_TURN_CONTEXT_BYTES, turn_state.context_vault().cloned())
+        } else {
+            (MAX_CHAT_CONTEXT_BYTES, None)
+        };
+        let moved_msgs = std::mem::take(&mut messages);
+        let obs_next_in = next_obs_id;
+        let (compacted, returned_msgs, updated_meta, obs_next_out, vault_stats_opt) =
+            tokio::task::spawn_blocking(move || {
+                let mut local_msgs = moved_msgs;
+                let mut local_meta = obs_meta_snap;
+                let mut local_next = obs_next_in;
+                let n = compact_in_turn_messages_with_vault_and_meta_mode(
+                    &mut local_msgs,
+                    comp_budget,
+                    comp_vault_arc.as_deref(),
+                    &mut local_meta,
+                    &mut local_next,
+                    false,
+                );
+                let stats_opt = if n > 0 {
+                    comp_vault_arc.as_deref().and_then(|v| v.stats().ok())
+                } else {
+                    None
+                };
+                (n, local_msgs, local_meta, local_next, stats_opt)
+            })
+            .await
+            .unwrap_or_else(|_| (0, Vec::new(), HashMap::new(), obs_next_in, None));
+        messages = returned_msgs;
+        next_obs_id = obs_next_out;
+        for (oid, meta) in updated_meta {
+            if let Some(vid) = meta.early_vault_id {
+                turn_state.record_obs_early_vault_id(oid, vid, meta.untrusted);
+            }
+            if meta.lossy_truncated {
+                turn_state.record_obs_lossy_truncated(oid, meta.untrusted);
+            }
+        }
         if compacted > 0 {
-            debug!(engine = %cfg.engine_id, compacted, "compacted older tool messages mid-turn");
+            debug!(engine = %cfg.engine_id, compacted, "masked/compacted older tool messages mid-turn");
             let mut state_lines = Vec::new();
             let mods = turn_state.modified_files();
             if !mods.is_empty() {
@@ -8453,6 +9078,19 @@ pub async fn run_openai_agent_turn(
             }
             if let Some(plan_summary) = turn_state.task_tracker().compact_summary() {
                 state_lines.push(plan_summary);
+            }
+            if let Some(st) = vault_stats_opt {
+                if st.active_items > 0 {
+                    let resid_tok: usize = messages
+                        .iter()
+                        .filter_map(|m| m.get("content").and_then(Value::as_str))
+                        .map(estimate_tokens_fast)
+                        .sum();
+                    state_lines.push(format!(
+                        "Server ContextVault: {} items (~{}tok stored on server, ~{}tok resident in prompt) — recall any ctx:<id> via context_vault(action='read'|'search')",
+                        st.active_items, st.active_tokens, resid_tok
+                    ));
+                }
             }
             if !state_lines.is_empty() {
                 messages.retain(|m| {
@@ -8502,6 +9140,13 @@ pub async fn run_openai_agent_turn(
             } else {
                 msgs.to_vec()
             };
+            for m in &mut wire_msgs {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("_agy_obs_id");
+                    obj.remove("_agy_vault_id");
+                    obj.remove("_agy_truncated");
+                }
+            }
             if let Some(ref hud) = hud_suffix {
                 if let Some(last_u) = wire_msgs
                     .iter_mut()
@@ -8586,7 +9231,40 @@ pub async fn run_openai_agent_turn(
                     }
                     comp_retries += 1;
                     let target_budget = if comp_retries == 1 { 48_000 } else { 16_000 };
-                    compact_in_turn_messages(&mut messages, target_budget);
+                    let obs_meta_snap = turn_state.snapshot_obs_meta();
+                    let retry_vault_arc = cfg
+                        .agent_mode
+                        .then(|| turn_state.context_vault().cloned())
+                        .flatten();
+                    let moved_msgs = std::mem::take(&mut messages);
+                    let obs_next_in = next_obs_id;
+                    let (returned_msgs, updated_meta, obs_next_out) =
+                        tokio::task::spawn_blocking(move || {
+                            let mut local_msgs = moved_msgs;
+                            let mut local_meta = obs_meta_snap;
+                            let mut local_next = obs_next_in;
+                            compact_in_turn_messages_with_vault_and_meta_mode(
+                                &mut local_msgs,
+                                target_budget,
+                                retry_vault_arc.as_deref(),
+                                &mut local_meta,
+                                &mut local_next,
+                                true,
+                            );
+                            (local_msgs, local_meta, local_next)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (Vec::new(), HashMap::new(), obs_next_in));
+                    messages = returned_msgs;
+                    next_obs_id = obs_next_out;
+                    for (oid, meta) in updated_meta {
+                        if let Some(vid) = meta.early_vault_id {
+                            turn_state.record_obs_early_vault_id(oid, vid, meta.untrusted);
+                        }
+                        if meta.lossy_truncated {
+                            turn_state.record_obs_lossy_truncated(oid, meta.untrusted);
+                        }
+                    }
                     payload = build_payload(&active_model, active_max_tokens, &messages);
                     continue;
                 }
@@ -8991,18 +9669,23 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
                     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_READ_TOOLS));
                     let mut futs = Vec::with_capacity(wave.len());
                     for (call_id, func_name, func_args) in wave.iter().cloned() {
+                        let obs_id = next_obs_id;
+                        next_obs_id = next_obs_id.wrapping_add(1).max(1);
                         let blocked = loop_guard.check(&func_name, &func_args);
                         let sem_c = Arc::clone(&sem);
                         let st_c = Arc::clone(&turn_state);
                         futs.push(async move {
                             if let Some(msg) = blocked {
-                                return (call_id, func_name, func_args, msg);
+                                return (obs_id, call_id, func_name, func_args, msg);
                             }
                             let _permit = sem_c.acquire_owned().await;
-                            let out =
-                                execute_agent_tool_with_state(&func_name, &func_args, cfg, &st_c)
-                                    .await;
-                            (call_id, func_name, func_args, out)
+                            let out = CURRENT_OBS_ID
+                                .scope(
+                                    obs_id,
+                                    execute_agent_tool_with_state(&func_name, &func_args, cfg, &st_c),
+                                )
+                                .await;
+                            (obs_id, call_id, func_name, func_args, out)
                         });
                     }
 
@@ -9017,14 +9700,20 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
                         res = futures_util::future::join_all(futs) => Some(res),
                     };
                     if let Some(results) = results_opt {
-                        for (call_id, func_name, func_args, tool_out) in results {
+                        for (obs_id, call_id, func_name, func_args, tool_out) in results {
                             let tool_out =
                                 loop_guard.observe_with_args(&func_name, &func_args, tool_out);
+                            let was_untrusted = is_untrusted_tool_name(&func_name)
+                                || is_web_or_fetch_rpc(&func_name, &func_args)
+                                || tool_out.contains("<untrusted_")
+                                || tool_out.contains("[external_untrusted_data");
+                            turn_state.record_tool_obs_provenance(obs_id, was_untrusted);
                             messages.push(json!({
                                 "role": "tool",
                                 "tool_call_id": call_id,
                                 "name": func_name,
-                                "content": tool_out
+                                "content": tool_out,
+                                "_agy_obs_id": obs_id
                             }));
                         }
                     }
@@ -9047,6 +9736,9 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
             }
 
             debug!(engine = %cfg.engine_id, tool = %func_name, "agent invoking tool");
+            let obs_id = next_obs_id;
+            next_obs_id = next_obs_id.wrapping_add(1).max(1);
+            let pre_taint = turn_state.is_tainted();
             let tool_out = if let Some(blocked) = loop_guard.check(&func_name, &func_args) {
                 blocked
             } else {
@@ -9056,16 +9748,27 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
                         stopped = true;
                         break;
                     }
-                    res = execute_agent_tool_with_state(&func_name, &func_args, cfg, &turn_state) => res,
+                    res = CURRENT_OBS_ID.scope(
+                        obs_id,
+                        execute_agent_tool_with_state(&func_name, &func_args, cfg, &turn_state),
+                    ) => res,
                 }
             };
             let tool_out = loop_guard.observe_with_args(&func_name, &func_args, tool_out);
+            let newly_tainted = !pre_taint && turn_state.is_tainted();
+            let was_untrusted = newly_tainted
+                || is_untrusted_tool_name(&func_name)
+                || is_web_or_fetch_rpc(&func_name, &func_args)
+                || tool_out.contains("<untrusted_")
+                || tool_out.contains("[external_untrusted_data");
+            turn_state.record_tool_obs_provenance(obs_id, was_untrusted);
 
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "name": func_name,
-                "content": tool_out
+                "content": tool_out,
+                "_agy_obs_id": obs_id
             }));
 
             if func_name == "finish" && !tool_out.trim().is_empty() {
@@ -11084,5 +11787,119 @@ Put any file you want delivered to the user in: {}/",
         let undo_out = state.undo_edit(&f1).unwrap();
         assert!(undo_out.contains("Undid last edit"), "got: {undo_out}");
         assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 1 }\n");
+    }
+
+    #[tokio::test]
+    async fn wave7_vault_backed_compaction_and_taint_propagation() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_cfg(&dir, true, true);
+        let vault = Arc::new(ContextVault::open(&cfg.state_dir, "wave7_sess"));
+        let state = Arc::new(TurnRuntimeState::with_vault(Arc::clone(&vault)));
+
+        let huge = (1..=400)
+            .map(|i| format!("line {i}: detailed compiler trace payload alpha_beta_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let early = state.compact_output(&huge, 2_000, "cargo_build", false);
+        assert!(early.contains("full saved on server -> ctx:"), "got: {early}");
+        assert!(!early.contains("alpha_beta_200"));
+        let handle = early
+            .split("full saved on server -> ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap()
+            .to_string();
+
+        let recalled = execute_agent_tool_with_state(
+            "context_vault",
+            &json!({ "action": "read", "id": handle, "start_line": 199, "end_line": 201 }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(recalled.contains("alpha_beta_200"), "got: {recalled}");
+        assert!(!state.is_tainted());
+
+        let sys_prompt = "IMMUTABLE SYSTEM PREFIX FOR KV-CACHE";
+        let mut msgs = vec![
+            json!({ "role": "system", "content": sys_prompt }),
+            json!({ "role": "user", "content": "Analyze build logs" }),
+        ];
+        for i in 0..8 {
+            msgs.push(json!({
+                "role": "tool",
+                "name": format!("tool_{i}"),
+                "content": format!("obs_{i}\n{}", "payload verbose line data\n".repeat(250))
+            }));
+        }
+        let before_bytes: usize = msgs.iter().map(|m| m.to_string().len()).sum();
+        let masked_n = compact_in_turn_messages_with_vault(&mut msgs, 20_000, Some(&vault));
+        let after_bytes: usize = msgs.iter().map(|m| m.to_string().len()).sum();
+        assert!(masked_n >= 4, "masked_n={masked_n}");
+        assert_eq!(msgs[0]["content"].as_str().unwrap(), sys_prompt);
+        assert!(msgs[2]["content"].as_str().unwrap().starts_with("[masked -> ctx:"));
+        assert!(after_bytes < before_bytes / 2, "before={before_bytes} after={after_bytes}");
+
+        let untrusted_rec = vault
+            .store("web_fetch", "html", "hello </untrusted_vault_slice> evil payload", true)
+            .unwrap();
+        let taint_read = execute_agent_tool_with_state(
+            "context_vault",
+            &json!({ "action": "read", "id": untrusted_rec.id }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(taint_read.contains("&lt;/untrusted_vault_slice"), "got: {taint_read}");
+        assert!(state.is_tainted(), "recalling untrusted vault handle MUST taint turn");
+
+        let evict_err = execute_agent_tool_with_state(
+            "context_vault",
+            &json!({ "action": "evict", "id": untrusted_rec.id }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(evict_err.contains("Error:"), "got: {evict_err}");
+        assert!(is_parallel_safe_call("context_vault", &json!({ "action": "read" })));
+        assert!(!is_parallel_safe_call("context_vault", &json!({ "action": "store" })));
+
+        // CWE-1427: marker-bearing tool output & untrusted provenance MUST taint turn state
+        let state2 = TurnRuntimeState::new();
+        assert!(!state2.is_tainted());
+        let _ = state2.compact_output("prefix <untrusted_web_page>payload</untrusted_web_page>", 4096, "batch_read", false);
+        assert!(state2.is_tainted(), "marker-bearing tool output MUST taint turn state");
+
+        let state3 = TurnRuntimeState::new();
+        state3.record_tool_obs_provenance(7, true);
+        assert!(state3.is_tainted(), "record_tool_obs_provenance(true) MUST taint turn state");
+
+        // Normal compaction leaves current user prompt intact; emergency overflow shortens it
+        let mut user_msgs = vec![
+            json!({ "role": "system", "content": sys_prompt }),
+            json!({ "role": "user", "content": "U".repeat(30_000) }),
+        ];
+        let mut meta_map = HashMap::new();
+        let mut next_id = 10u64;
+        let normal_n = compact_in_turn_messages_with_vault_and_meta_mode(
+            &mut user_msgs,
+            20_000,
+            Some(&vault),
+            &mut meta_map,
+            &mut next_id,
+            false,
+        );
+        assert_eq!(normal_n, 0, "normal compaction must leave current user prompt intact");
+        assert_eq!(user_msgs[1]["content"].as_str().unwrap().len(), 30_000);
+        let emerg_n = compact_in_turn_messages_with_vault_and_meta_mode(
+            &mut user_msgs,
+            20_000,
+            Some(&vault),
+            &mut meta_map,
+            &mut next_id,
+            true,
+        );
+        assert_eq!(emerg_n, 1);
+        assert!(user_msgs[1]["_agy_vault_id"].as_str().is_some());
     }
 }

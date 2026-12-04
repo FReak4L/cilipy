@@ -347,7 +347,30 @@ pub async fn dispatch_section_tool(
         SectionId::Sessions => {
             sessions::call_sessions_tool(&*env.host, &env.state_dir, &env.workspace, &spec.name, &args)
         }
-        SectionId::Optimizer => optimizer::call_optimizer_tool(&*env.host, &spec.name, &args),
+        SectionId::Optimizer => {
+            if matches!(
+                spec.name.as_str(),
+                "opt_vault_read" | "opt_vault_write" | "opt_observation_mask"
+            ) {
+                let host = Arc::clone(&env.host);
+                let principal_owned = principal.clone();
+                let state_dir = env.state_dir.clone();
+                let tool_name = spec.name.clone();
+                tokio::task::spawn_blocking(move || {
+                    optimizer::call_optimizer_tool_scoped(
+                        &*host,
+                        &principal_owned,
+                        &state_dir,
+                        &tool_name,
+                        &args,
+                    )
+                })
+                .await
+                .map_err(|e| format!("optimizer vault worker failed: {e}"))?
+            } else {
+                optimizer::call_optimizer_tool(&*env.host, &spec.name, &args)
+            }
+        }
         SectionId::Federation => call_federation_section(env, principal, &spec.name, args).await,
         SectionId::Browser => {
             browser::call_browser_tool(principal, &env.state_dir, &env.workspace, &spec.name, &args)

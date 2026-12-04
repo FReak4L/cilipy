@@ -5,6 +5,7 @@ pub mod agent_runtime;
 pub mod code_exec;
 pub mod code_to_md;
 pub mod command_guard;
+pub mod context_vault;
 pub mod engines;
 pub mod exec_backend;
 pub mod fleet_updater;
