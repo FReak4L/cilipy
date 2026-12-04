@@ -340,6 +340,7 @@ def safe_extract_rec(zpath, dest, depth, counters):
         infos = zf.infolist()
         if counters['files'] + len(infos) > MAX_ZIP_FILES:
             raise RuntimeError(f"Zip bomb limit exceeded: >{MAX_ZIP_FILES} entries")
+        counters['files'] += len(infos)
         declared_total = 0
         for info in infos:
             if info.is_dir():
@@ -377,9 +378,6 @@ def safe_extract_rec(zpath, dest, depth, counters):
             if info.is_dir():
                 os.makedirs(target, exist_ok=True)
             else:
-                counters['files'] += 1
-                if counters['files'] > MAX_ZIP_FILES:
-                    raise RuntimeError(f"Zip bomb limit exceeded: >{MAX_ZIP_FILES} files")
                 if info.file_size > MAX_ZIP_FILE_BYTES:
                     raise RuntimeError(f"Zip bomb limit exceeded: entry {info.filename} > {MAX_ZIP_FILE_BYTES} bytes")
                 os.makedirs(os.path.dirname(target), exist_ok=True)
