@@ -557,40 +557,23 @@ pub async fn run_exec_command(opts: &ExecOptions) -> ExecOutcome {
                 (c, "bwrap")
             }
             Err(bwrap_err) => {
-                // Non-root callers MUST fail closed if no OS isolation backend exists!
+                // Non-root callers MUST fail closed if bubblewrap mount/user-namespace isolation is unavailable.
+                // Never degrade to bare `unshare` (which lacks rootfs isolation and preserves UID 0).
                 if !opts.allow_root {
-                    if let Some(unshare) = unshare_binary_path() {
-                        let mut c = Command::new(unshare);
-                        c.args(["--pid", "--fork", "--uts", "--ipc"]);
-                        if !opts.allow_network {
-                            c.arg("--net");
-                        }
-                        c.args([
-                            "--",
-                            "/bin/bash",
-                            "-c",
-                            "ulimit -u 128 -f 262144 2>/dev/null; exec /bin/bash -c \"$1\"",
-                            "--",
-                            &opts.command,
-                        ]);
-                        c.current_dir(&opts.cwd);
-                        (c, "unshare")
-                    } else {
-                        return ExecOutcome {
-                            exit_code: Some(126),
-                            signal: None,
-                            timed_out: false,
-                            sandboxed: true,
-                            backend: "none",
-                            stdout: String::new(),
-                            stderr: format!(
-                                "Sandbox unavailable (fail-closed): {bwrap_err}; install bubblewrap."
-                            ),
-                            stdout_total_bytes: 0,
-                            stderr_total_bytes: 0,
-                            elapsed_ms: started.elapsed().as_millis(),
-                        };
-                    }
+                    return ExecOutcome {
+                        exit_code: Some(126),
+                        signal: None,
+                        timed_out: false,
+                        sandboxed: true,
+                        backend: "none",
+                        stdout: String::new(),
+                        stderr: format!(
+                            "Sandbox unavailable (fail-closed): {bwrap_err}; install bubblewrap."
+                        ),
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    };
                 } else {
                     let mut c = Command::new("/bin/bash");
                     c.arg("-c").arg(&opts.command).current_dir(&opts.cwd);

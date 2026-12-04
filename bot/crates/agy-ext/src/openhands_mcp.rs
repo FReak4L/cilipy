@@ -576,6 +576,7 @@ fn tool_reply(id: Value, text: String) -> Value {
     let trimmed = text.trim_start();
     if trimmed.starts_with("Error:")
         || trimmed.starts_with("Error ")
+        || trimmed.starts_with("[status: error]")
         || trimmed.starts_with("Permission denied:")
         || trimmed.starts_with("Access denied:")
         || trimmed.starts_with("Blocked:")
@@ -728,7 +729,7 @@ async fn dispatch_tool_call(
                 return err_text(id, "Error: 'task' must not be empty.".to_string());
             }
             if !allow_root {
-                for key in ["attachments", "files", "context_paths"] {
+                for key in ["attach_paths", "attachments", "files", "context_paths"] {
                     if let Some(arr) = targs.get(key).and_then(Value::as_array) {
                         for item in arr.iter().filter_map(Value::as_str) {
                             if let Err(e) = ctx.resolve_scoped_path(Some(item), false) {
@@ -1334,5 +1335,34 @@ mod tests {
                 .unwrap()
                 .contains("escapes workspace"));
         }
+
+        // Thread 4 regression: oh_delegate_agent attach_paths outside workspace must be blocked
+        let bad_attach = handle_mcp_request_with_privileges(
+            &json!({
+                "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                "params": {
+                    "name": "oh_delegate_agent",
+                    "arguments": {
+                        "task": "summarize",
+                        "attach_paths": [secret_file.to_string_lossy()]
+                    }
+                }
+            }),
+            &ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_attach["result"]["isError"], json!(true));
+        assert!(bad_attach["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("escapes workspace"));
+
+        // Thread 2 regression: [status: error] replies must carry isError=true
+        let st_err = tool_reply(json!(25), "[status: error] verification failed".to_string());
+        assert_eq!(st_err["result"]["isError"], json!(true));
+        let st_ok = tool_reply(json!(26), "[status: ok] all good".to_string());
+        assert!(st_ok["result"].get("isError").is_none());
     }
 }

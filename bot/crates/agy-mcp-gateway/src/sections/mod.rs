@@ -540,6 +540,13 @@ async fn call_federation_section(
             let raw = resolve_enabled_server(&env.mcp_config, srv_name)?;
             let canonical_srv = &raw.name;
 
+            if !principal.allow_root_access
+                && !agy_ext::agent_runtime::is_non_root_allowed_mcp(canonical_srv, target_tool)
+            {
+                return Err(format!(
+                    "Permission denied: federated tool '{canonical_srv}.{target_tool}' requires root_access"
+                ));
+            }
             if !principal.allow_write && !is_readonly_mcp_tool(target_tool) {
                 return Err(format!(
                     "Tool '{canonical_srv}.{target_tool}' is not read-only and requires write scope"
@@ -613,4 +620,16 @@ async fn call_upstream_mcp(
         .call_pooled_stdio_mcp_cmd(&cmd, tool_name, arguments, Some(&env_map), timeout_secs)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn federation_non_root_gate_blocks_openhands_and_install_skill() {
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("openhands", "oh_file_editor"));
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("OpenHands", "oh_execute_code"));
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("skills-catalog", "install_skill"));
+        assert!(agy_ext::agent_runtime::is_non_root_allowed_mcp("skills-catalog", "search_skills"));
+        assert!(agy_ext::agent_runtime::is_non_root_allowed_mcp("search-v3", "search_web_v3"));
+    }
 }
