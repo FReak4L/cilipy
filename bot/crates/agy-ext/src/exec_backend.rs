@@ -400,7 +400,13 @@ pub fn build_bwrap_argv(
     let canon_ws = std::fs::canonicalize(workspace_root)
         .map_err(|e| format!("cannot canonicalize workspace {}: {e}", workspace_root.display()))?;
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| canon_ws.clone());
-    let effective_cwd = if canon_cwd.starts_with(&canon_ws) {
+    let cwd_in_extra_rw = extra_rw_binds.iter().any(|(src, dst)| {
+        let Ok(canon_src) = std::fs::canonicalize(src) else {
+            return false;
+        };
+        canon_cwd.starts_with(&canon_src) && canon_src == *dst
+    });
+    let effective_cwd = if canon_cwd.starts_with(&canon_ws) || cwd_in_extra_rw {
         canon_cwd
     } else {
         canon_ws.clone()
@@ -806,5 +812,36 @@ mod tests {
         assert!(!res.stdout.contains("BOT_TOKEN"));
         assert!(!res.stdout.contains("root:$"));
         assert!(dir.path().join("ws_ok.txt").exists());
+    }
+
+    #[test]
+    fn bwrap_argv_chdirs_into_bound_extra_cwd_and_falls_back_when_unbound() {
+        if bwrap_binary_path().is_none() {
+            return;
+        }
+        let ws = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let rpc = TempDir::new().unwrap();
+        let canon_ws = std::fs::canonicalize(ws.path()).unwrap();
+        let canon_other = std::fs::canonicalize(other.path()).unwrap();
+
+        // Unbound out-of-workspace cwd must fall back to workspace_root
+        let unbound = build_bwrap_argv(ws.path(), other.path(), false, &[], &[], &["true".into()])
+            .expect("argv");
+        let chdir_idx = unbound.iter().position(|a| a == "--chdir").unwrap();
+        assert_eq!(unbound[chdir_idx + 1], canon_ws.to_string_lossy());
+
+        // Bound out-of-workspace cwd placed before /run/agy-rpc must be honored by --chdir
+        let extra_rw = vec![
+            (canon_other.clone(), canon_other.clone()),
+            (rpc.path().to_path_buf(), PathBuf::from("/run/agy-rpc")),
+        ];
+        let bound = build_bwrap_argv(ws.path(), other.path(), false, &[], &extra_rw, &["true".into()])
+            .expect("argv");
+        let chdir_idx = bound.iter().position(|a| a == "--chdir").unwrap();
+        assert_eq!(bound[chdir_idx + 1], canon_other.to_string_lossy());
+        let other_pos = bound.iter().position(|a| a == &canon_other.to_string_lossy()).unwrap();
+        let rpc_pos = bound.iter().position(|a| a == "/run/agy-rpc").unwrap();
+        assert!(other_pos < rpc_pos, "cwd bind must precede /run/agy-rpc bind");
     }
 }

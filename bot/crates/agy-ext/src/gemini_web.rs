@@ -1221,14 +1221,125 @@ fn neutralize_gem_xml_closes(s: &str) -> String {
         .replace("</knowledge_sources>", "&lt;/knowledge_sources&gt;")
 }
 
+fn is_forbidden_gem_source_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname == ".env"
+        || fname.ends_with(".env")
+        || fname.ends_with(".session")
+        || fname == "mcp_config.json"
+        || fname == "antigravity-oauth-token"
+        || fname == "shadow"
+    {
+        return true;
+    }
+    lower.contains("/etc/agy-telegram/")
+        || lower.contains("/var/lib/agy-telegram/accounts/")
+        || lower.contains("/.ssh/")
+        || lower.contains("antigravity-oauth-token")
+}
+
+#[cfg(unix)]
+fn open_confined_file_no_follow(root: &Path, rel: &Path) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let c_root = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in root path"))?;
+    let root_fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    let comps: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            std::path::Component::CurDir => None,
+            _ => Some(std::ffi::OsStr::new("..")),
+        })
+        .collect();
+    if comps.is_empty() || comps.iter().any(|c| *c == "..") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid relative path component",
+        ));
+    }
+
+    for seg in &comps[..comps.len() - 1] {
+        let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in segment")
+        })?;
+        let next_fd = unsafe {
+            libc::openat(
+                std::os::unix::io::AsRawFd::as_raw_fd(&cur_dir),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    let c_leaf = CString::new(comps[comps.len() - 1].as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in filename"))?;
+    let file_fd = unsafe {
+        libc::openat(
+            std::os::unix::io::AsRawFd::as_raw_fd(&cur_dir),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if file_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { fs::File::from_raw_fd(file_fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_confined_file_no_follow(root: &Path, rel: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(root.join(rel))
+}
+
 /// Build an XML-bounded Gem system instruction block including all attached local Knowledge Pack sources.
-pub fn build_gem_system_block(gem: &GeminiGem) -> String {
+/// Enforces read-time directory+leaf O_NOFOLLOW confinement, credential path denial, bounded reads,
+/// and secret redaction (eliminating TOCTOU intermediate-directory symlink races).
+pub fn build_gem_system_block_scoped(
+    gem: &GeminiGem,
+    allow_root: bool,
+    workspace_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
     let mut out = format!(
         "<gem id=\"{}\" name=\"{}\">\n<instructions>\n{}\n</instructions>",
         sanitize_xml_attr(&gem.id),
         sanitize_xml_attr(&gem.name),
         neutralize_gem_xml_closes(gem.system_prompt.trim())
     );
+    let canon_ws = workspace_root.and_then(|p| fs::canonicalize(p).ok());
+    let canon_gem_dir = state_dir.and_then(|sd| fs::canonicalize(gemini_gem_sources_dir(sd, &gem.id)).ok());
+
     let mut used = 0usize;
     let mut attached = Vec::new();
     for raw_path in &gem.source_files {
@@ -1236,13 +1347,58 @@ pub fn build_gem_system_block(gem: &GeminiGem) -> String {
             break;
         }
         let p = Path::new(raw_path);
-        let Ok(bytes) = fs::read(p) else {
+        let Ok(sym_meta) = fs::symlink_metadata(p) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&bytes);
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(p) else {
+            continue;
+        };
+        if is_forbidden_gem_source_path(&canon) || is_forbidden_gem_source_path(p) {
+            continue;
+        }
+        let file = if !allow_root {
+            let opened = if let Some(ref w) = canon_ws {
+                canon
+                    .strip_prefix(w)
+                    .ok()
+                    .and_then(|rel| open_confined_file_no_follow(w, rel).ok())
+            } else {
+                None
+            };
+            let opened = opened.or_else(|| {
+                canon_gem_dir.as_ref().and_then(|g| {
+                    canon
+                        .strip_prefix(g)
+                        .ok()
+                        .and_then(|rel| open_confined_file_no_follow(g, rel).ok())
+                })
+            });
+            let Some(f) = opened else {
+                continue;
+            };
+            f
+        } else {
+            let Ok(rel_root) = canon.strip_prefix(Path::new("/")) else {
+                continue;
+            };
+            let Ok(f) = open_confined_file_no_follow(Path::new("/"), rel_root) else {
+                continue;
+            };
+            f
+        };
         let remain = MAX_TOTAL_SOURCE_BYTES.saturating_sub(used);
         let cap = MAX_SOURCE_BYTES_PER_FILE.min(remain);
-        let clipped = neutralize_gem_xml_closes(truncate_utf8_bytes(&text, cap));
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, cap as u64), &mut buf).is_err()
+        {
+            continue;
+        }
+        let raw_text = String::from_utf8_lossy(&buf);
+        let redacted = crate::mcp_client::redact_secrets_in_text(&raw_text);
+        let clipped = neutralize_gem_xml_closes(truncate_utf8_bytes(&redacted, cap));
         used += clipped.len();
         let fname = sanitize_xml_attr(
             p.file_name()
@@ -1258,6 +1414,11 @@ pub fn build_gem_system_block(gem: &GeminiGem) -> String {
     }
     out.push_str("\n</gem>");
     out
+}
+
+/// Build an XML-bounded Gem system instruction block (unconfined convenience wrapper for tests/owner).
+pub fn build_gem_system_block(gem: &GeminiGem) -> String {
+    build_gem_system_block_scoped(gem, true, None, None)
 }
 
 /// Extract Canvas code/doc blocks (` ```lang\n// filename: foo.ext\n...``` ` or ` ```ts title="app.ts" `) and save them to `outbox_dir`.
@@ -1385,6 +1546,7 @@ fn is_retryable_account_error(err: &str) -> bool {
         || low.contains("connection refused")
         || low.contains("connection reset")
         || low.contains("timed out")
+        || low.contains("refusing unpinned external image hostname over configured proxy")
 }
 
 /// Zero-dependency RFC 4648 standard base64 decoder for image `b64_json` payloads.
@@ -1462,22 +1624,73 @@ pub fn resolve_model_for_account(
     kind.default_model().to_string()
 }
 
+const MAX_GEMINI_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_GEMINI_GEN_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+fn is_public_image_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            let is_benchmark = o[0] == 198 && (18..=19).contains(&o[1]);
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_benchmark)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_image_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local)
+        }
+    }
+}
+
+fn sanitize_gemini_image_err(raw: &str, account: &GeminiAccount) -> String {
+    let mut s = redact_secret(raw, &account.api_key);
+    if let Some(ref p) = account.proxy_url {
+        s = redact_secret(&s, p);
+        if let Ok(u) = reqwest::Url::parse(p) {
+            if let Some(pw) = u.password() {
+                s = redact_secret(&s, pw);
+            }
+        }
+    }
+    crate::mcp_client::redact_secrets_in_text(&s)
+}
+
 /// Generate an image via OpenAI-compatible `/v1/images/generations` and save it into `outbox_dir`.
-/// Supports `data[0].b64_json`, inline `data:image/...;base64,...`, or same-host/safe HTTPS `data[0].url`.
+/// Supports `data[0].b64_json`, inline `data:image/...;base64,...`, or same-origin/safe HTTPS `data[0].url`.
 pub async fn generate_gemini_image(
     account: &GeminiAccount,
     model: &str,
     prompt: &str,
     outbox_dir: &Path,
 ) -> Result<(PathBuf, String), String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(ref p) = account.proxy_url {
-        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("Invalid sticky proxy: {e}"))?;
+        let proxy = reqwest::Proxy::all(p)
+            .map_err(|e| sanitize_gemini_image_err(&format!("Invalid sticky proxy: {e}"), account))?;
         builder = builder.proxy(proxy);
     }
     let client = builder
         .build()
-        .map_err(|e| format!("HTTP client build error: {e}"))?;
+        .map_err(|e| sanitize_gemini_image_err(&format!("HTTP client build error: {e}"), account))?;
 
     let base = account.base_url.trim_end_matches('/');
     let url = format!("{base}/images/generations");
@@ -1492,24 +1705,35 @@ pub async fn generate_gemini_image(
     if !account.api_key.trim().is_empty() {
         req = req.bearer_auth(account.api_key.trim());
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
-        .map_err(|e| format!("Image request failed: {e}"))?;
+        .map_err(|e| sanitize_gemini_image_err(&format!("Image request failed: {e}"), account))?;
     let status = resp.status();
-    let txt = resp
-        .text()
-        .await
-        .map_err(|e| format!("Image body read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            txt.chars().take(240).collect::<String>()
-        ));
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_GEMINI_GEN_BODY_BYTES {
+            return Err("Image generation response exceeds 32 MiB safety limit".to_string());
+        }
     }
-    let v: Value =
-        serde_json::from_str(&txt).map_err(|e| format!("Invalid image JSON response: {e}"))?;
+    let mut raw_body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| sanitize_gemini_image_err(&format!("Image body read failed: {e}"), account))?
+    {
+        if raw_body.len().saturating_add(chunk.len()) > MAX_GEMINI_GEN_BODY_BYTES {
+            return Err("Image generation response exceeds 32 MiB safety limit".to_string());
+        }
+        raw_body.extend_from_slice(&chunk);
+    }
+    let txt = String::from_utf8_lossy(&raw_body).into_owned();
+    if !status.is_success() {
+        let sanitized = sanitize_gemini_image_err(&txt, account);
+        let preview: String = sanitized.chars().take(240).collect();
+        return Err(format!("HTTP {}: {}", status.as_u16(), preview));
+    }
+    let v: Value = serde_json::from_str(&txt)
+        .map_err(|e| sanitize_gemini_image_err(&format!("Invalid image JSON response: {e}"), account))?;
     let item = v
         .get("data")
         .and_then(Value::as_array)
@@ -1527,7 +1751,7 @@ pub async fn generate_gemini_image(
         if let Some((_, rest)) = img_url.split_once("base64,") {
             decode_base64_std(rest.trim()).map_err(|e| format!("Data URL decode failed: {e}"))?
         } else {
-            // Allow relative/same-host sidecar download or public HTTPS (block foreign private metadata hosts).
+            // Allow same-origin (scheme + host + port) sidecar download or public HTTPS with DNS IP check.
             let parsed_img = reqwest::Url::parse(img_url)
                 .or_else(|_| {
                     let origin = reqwest::Url::parse(base)
@@ -1536,40 +1760,92 @@ pub async fn generate_gemini_image(
                     reqwest::Url::parse(&format!("{origin}/{}", img_url.trim_start_matches('/')))
                 })
                 .map_err(|e| format!("Invalid image url: {e}"))?;
-            let same_host = reqwest::Url::parse(base)
+            let same_origin = reqwest::Url::parse(base)
                 .ok()
-                .and_then(|b| b.host_str().map(|h| Some(h) == parsed_img.host_str()))
+                .map(|b| {
+                    b.scheme().eq_ignore_ascii_case(parsed_img.scheme())
+                        && b.host_str().map(str::to_ascii_lowercase)
+                            == parsed_img.host_str().map(str::to_ascii_lowercase)
+                        && b.port_or_known_default() == parsed_img.port_or_known_default()
+                })
                 .unwrap_or(false);
-            if !same_host && parsed_img.scheme() != "https" {
+            if !same_origin && parsed_img.scheme() != "https" {
                 return Err("Refusing non-HTTPS external image URL".to_string());
             }
-            if !same_host {
-                let host = parsed_img.host_str().unwrap_or("");
-                if host == "localhost"
-                    || host == "127.0.0.1"
-                    || host == "::1"
-                    || host.starts_with("169.254.")
-                    || host.starts_with("10.")
-                {
-                    return Err("Refusing private-network image redirect".to_string());
+            let mut fetch_client = client.clone();
+            if !same_origin {
+                let raw_host = parsed_img.host_str().unwrap_or("");
+                let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+                if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
+                    return Err("Refusing private-network image URL".to_string());
+                }
+                let port = parsed_img.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    if !is_public_image_ip(ip) {
+                        return Err("Refusing private-network image IP".to_string());
+                    }
+                    vec![std::net::SocketAddr::new(ip, port)]
+                } else {
+                    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                        .await
+                        .map_err(|e| format!("Image host DNS resolution failed: {e}"))?
+                        .collect();
+                    if resolved.is_empty() || resolved.iter().any(|a| !is_public_image_ip(a.ip())) {
+                        return Err("Refusing private-network image host".to_string());
+                    }
+                    resolved
+                };
+                if account.proxy_url.is_some() {
+                    // HTTP CONNECT / socks5h proxies resolve hostnames remotely, bypassing local DNS pinning.
+                    // Fail closed for external hostname targets when a proxy is configured (literal public IPs are allowed).
+                    if host.parse::<std::net::IpAddr>().is_err() {
+                        return Err(
+                            "Refusing unpinned external image hostname over configured proxy; use b64_json or same-origin URL"
+                                .to_string(),
+                        );
+                    }
+                } else if !addrs.is_empty() {
+                    fetch_client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(120))
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .resolve_to_addrs(host, &addrs)
+                        .build()
+                        .map_err(|e| format!("Pinned image HTTP client build error: {e}"))?;
                 }
             }
-            let r = client
+            let mut r = fetch_client
                 .get(parsed_img)
                 .send()
                 .await
-                .map_err(|e| format!("Image URL fetch failed: {e}"))?;
+                .map_err(|e| sanitize_gemini_image_err(&format!("Image URL fetch failed: {e}"), account))?;
             if !r.status().is_success() {
                 return Err(format!("Image URL HTTP {}", r.status().as_u16()));
             }
-            r.bytes()
+            if let Some(cl) = r.content_length() {
+                if cl as usize > MAX_GEMINI_IMAGE_BYTES {
+                    return Err("Image response exceeds 20 MiB safety limit".to_string());
+                }
+            }
+            let mut out_bytes = Vec::new();
+            while let Some(chunk) = r
+                .chunk()
                 .await
-                .map_err(|e| format!("Image URL body failed: {e}"))?
-                .to_vec()
+                .map_err(|e| sanitize_gemini_image_err(&format!("Image URL body failed: {e}"), account))?
+            {
+                if out_bytes.len().saturating_add(chunk.len()) > MAX_GEMINI_IMAGE_BYTES {
+                    return Err("Image response exceeds 20 MiB safety limit".to_string());
+                }
+                out_bytes.extend_from_slice(&chunk);
+            }
+            out_bytes
         }
     } else {
         return Err("Image response missing b64_json and url".to_string());
     };
+    if bytes.len() > MAX_GEMINI_IMAGE_BYTES {
+        return Err("Image response exceeds 20 MiB safety limit".to_string());
+    }
 
     let ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "jpg"
@@ -1761,7 +2037,15 @@ pub async fn run_gemini_web_turn(
             GeminiChatMode::Chat | GeminiChatMode::Image => GEMINI_CHAT_SYSTEM_PROMPT,
         };
         let system_prompt = if let Some(ref gem) = active_gem {
-            format!("{base_sys}\n\n{}", build_gem_system_block(gem))
+            format!(
+                "{base_sys}\n\n{}",
+                build_gem_system_block_scoped(
+                    gem,
+                    params.allow_root,
+                    Some(params.workspace_root),
+                    Some(params.state_dir),
+                )
+            )
         } else {
             base_sys.to_string()
         };
@@ -2356,5 +2640,58 @@ mod tests {
         let mut p_rm = GeminiAccountPool::load_locked(&state);
         assert!(p_rm.remove("mo-blk"));
         assert!(!ACCOUNT_SEMAPHORES.lock().unwrap().contains_key("mo-blk"));
+    }
+
+    #[test]
+    fn wave5_gem_sources_reject_symlinks_non_root_escape_and_private_image_ips() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secret_file = outside.join("secret.txt");
+        fs::write(&secret_file, "TOP_SECRET_VALUE").unwrap();
+        let ws_link = ws.join("link.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_file, &ws_link).unwrap();
+
+        let ws_ok = ws.join("notes.md");
+        fs::write(&ws_ok, "safe content").unwrap();
+
+        let gem = GeminiGem {
+            id: "g1".into(),
+            name: "Gem".into(),
+            system_prompt: "prompt".into(),
+            remote_gem_id: None,
+            source_files: vec![
+                ws_link.to_string_lossy().to_string(),
+                secret_file.to_string_lossy().to_string(),
+                ws_ok.to_string_lossy().to_string(),
+            ],
+            canvas_default: false,
+            updated_at: 0,
+        };
+        let block = build_gem_system_block_scoped(&gem, false, Some(&ws), Some(dir.path()));
+        assert!(!block.contains("TOP_SECRET_VALUE"));
+        assert!(block.contains("safe content"));
+
+        // Private / loopback / IPv6-mapped / ULA IPs must be rejected
+        assert!(!is_public_image_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_image_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_image_ip("172.16.0.5".parse().unwrap()));
+        assert!(!is_public_image_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_public_image_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_public_image_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_image_ip("::1".parse().unwrap()));
+        assert!(!is_public_image_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_image_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_image_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_public_image_ip("8.8.8.8".parse().unwrap()));
+
+        // Proxied external image hostname refusal must trigger failover to next eligible account
+        assert!(is_retryable_account_error(
+            "Refusing unpinned external image hostname over configured proxy; use b64_json or same-origin URL"
+        ));
     }
 }

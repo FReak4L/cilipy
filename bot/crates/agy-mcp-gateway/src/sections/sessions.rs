@@ -30,7 +30,7 @@ pub fn sessions_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "session_select".to_string(),
             section: SectionId::Sessions,
-            risk: ToolRisk::Write,
+            risk: ToolRisk::OwnerAdmin,
             untrusted_output: false,
             description: "Switch active bot conversation to an existing conversation_id or start a fresh session (new_session=true).".to_string(),
             input_schema: json!({
@@ -166,8 +166,8 @@ pub fn call_sessions_tool(
             let mut items = Vec::new();
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for ent in rd.flatten() {
-                    if let Ok(meta) = ent.metadata() {
-                        if meta.is_file() {
+                    if let Ok(meta) = std::fs::symlink_metadata(ent.path()) {
+                        if !meta.file_type().is_symlink() && meta.is_file() {
                             let mtime = meta
                                 .modified()
                                 .ok()
@@ -202,8 +202,22 @@ pub fn call_sessions_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(8192)
                 .clamp(512, 32_768) as usize;
-            let p = state_dir.join("transcripts").join(fname);
-            let raw = std::fs::read_to_string(&p).map_err(|e| format!("reading transcript: {e}"))?;
+            let dir = state_dir.join("transcripts");
+            let p = dir.join(fname);
+            let sym_meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("reading transcript: {e}"))?;
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return Err("invalid transcript target: symlinks are not permitted".to_string());
+            }
+            let canon_dir = std::fs::canonicalize(&dir)
+                .map_err(|e| format!("resolving transcript dir: {e}"))?;
+            let canon_p = std::fs::canonicalize(&p)
+                .map_err(|e| format!("resolving transcript: {e}"))?;
+            if !canon_p.starts_with(&canon_dir) {
+                return Err("transcript path escapes transcripts directory".to_string());
+            }
+            let raw = std::fs::read_to_string(&canon_p)
+                .map_err(|e| format!("reading transcript: {e}"))?;
             let safe = agy_ext::mcp_client::redact_secrets_in_text(&raw);
             Ok(json!({
                 "filename": fname,

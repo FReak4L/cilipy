@@ -440,10 +440,22 @@ async fn guard_middleware(
         return resp;
     };
 
+    let is_sse = req.uri().path().ends_with("/sse");
     let mut req = req;
     req.extensions_mut().insert(VerifiedClientIp(client_ip.clone()));
 
-    let mut resp = next.run(req).await;
+    let mut resp = if is_sse {
+        next.run(req).await
+    } else {
+        match tokio::time::timeout(std::time::Duration::from_secs(300), next.run(req)).await {
+            Ok(r) => r,
+            Err(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"error": "request_timeout"})),
+            )
+                .into_response(),
+        }
+    };
     if resp.status() == StatusCode::UNAUTHORIZED {
         // Don't penalize standard OAuth discovery 401 probe on first hit too harshly; still counted
         state.record_auth_failure(&client_ip);

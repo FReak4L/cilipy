@@ -751,12 +751,22 @@ pub async fn edit_widget_action(
             chat_data,
             public_data,
         }) => {
-            let cid = act_cid.or_else(|| if inline_message_id.is_some() { None } else { Some(chat_id) });
+            let cid = if ctx.is_owner(chat_id) {
+                act_cid.or_else(|| if inline_message_id.is_some() { None } else { Some(chat_id) })
+            } else {
+                // Non-owner outbox actions are strictly confined to the caller's own chat.
+                Some(chat_id)
+            };
+            let eff_inline = if ctx.is_owner(chat_id) {
+                inline_message_id.as_deref()
+            } else {
+                None
+            };
             edit_message_widget_safe(
                 ctx,
                 cid,
                 *message_id,
-                inline_message_id.as_deref(),
+                eff_inline,
                 public_data.as_deref().map(WidgetData::Str),
                 chat_data.as_deref().map(WidgetData::Str),
             )
@@ -841,19 +851,63 @@ pub async fn show_widget_menu(
     }
 }
 
+fn can_non_owner_access_shared_widget(
+    ctx: &BotCtx,
+    chat_id: i64,
+    wid: &str,
+    handler: Option<&str>,
+) -> bool {
+    if handler
+        .map(|h| h.trim().eq_ignore_ascii_case("telemetry"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    ctx.widgets
+        .get_webapp_widget(wid)
+        .is_some_and(|w| {
+            w.chat_id == Some(chat_id)
+                && !w
+                    .handler
+                    .as_deref()
+                    .map(|h| h.trim().eq_ignore_ascii_case("telemetry"))
+                    .unwrap_or(false)
+        })
+}
+
 /// Render or edit the `/widget list` tracked widgets card.
-pub async fn show_widget_list(ctx: &Arc<BotCtx>, cq: Option<&CallbackQuery>, chat_id: i64) {
-    let rec = ctx.widgets.list_recent(8);
+pub async fn show_widget_list(
+    ctx: &Arc<BotCtx>,
+    cq: Option<&CallbackQuery>,
+    chat_id: i64,
+    uid: i64,
+) {
+    let rec = ctx.widgets.list_recent(24);
+    let is_owner = ctx.is_owner(uid);
+    let visible_shared: Vec<_> = rec
+        .shared
+        .iter()
+        .filter(|s| {
+            is_owner || can_non_owner_access_shared_widget(ctx, chat_id, &s.widget_id, s.handler.as_deref())
+        })
+        .take(4)
+        .collect();
+    let visible_messages: Vec<_> = rec
+        .messages
+        .iter()
+        .filter(|m| is_owner || m.chat_id == Some(chat_id))
+        .take(4)
+        .collect();
     let mut lines = vec![
         format!("### {} ویجت‌های ردیابی‌شده", ctx.premium.md("folder")),
         String::new(),
     ];
     let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
 
-    if !rec.shared.is_empty() || !rec.messages.is_empty() {
+    if !visible_shared.is_empty() || !visible_messages.is_empty() {
         lines.push("| نوع | شناسه | توضیح |".to_string());
         lines.push("|---|---|---|".to_string());
-        for s in rec.shared.iter().take(4) {
+        for s in visible_shared {
             let short_id = truncate_chars(&s.widget_id, 12);
             let slug = s.slug.as_deref().unwrap_or(&short_id);
             let cap = s.caption.as_deref().unwrap_or(slug);
@@ -876,7 +930,7 @@ pub async fn show_widget_list(ctx: &Arc<BotCtx>, cq: Option<&CallbackQuery>, cha
                 None,
             )]);
         }
-        for m in rec.messages.iter().take(4) {
+        for m in visible_messages {
             let mid_lbl = m
                 .message_id
                 .map(|v| v.to_string())
@@ -994,12 +1048,26 @@ pub async fn cmd_widget(ctx: &Arc<BotCtx>, msg: &Message, arg: &str) {
     }
 
     if sub == "list" {
-        show_widget_list(ctx, None, msg.chat.id).await;
+        show_widget_list(ctx, None, msg.chat.id, uid).await;
         return;
     }
 
     if sub == "resend" && !p1.is_empty() {
         let sp = build_shared_resend_spec(ctx, p1);
+        let wid = sp.widget_id.as_deref().unwrap_or(p1);
+        if !ctx.is_owner(uid)
+            && !can_non_owner_access_shared_widget(ctx, msg.chat.id, wid, sp.handler.as_deref())
+        {
+            let _ = ctx
+                .render
+                .send_html_simple(
+                    msg.chat.id,
+                    "🔒 <i>Owner permission or chat ownership required to resend this widget.</i>",
+                    None,
+                )
+                .await;
+            return;
+        }
         let _ = send_widget_safe(ctx, msg.chat.id, sp).await;
         return;
     }
@@ -1032,6 +1100,17 @@ pub async fn cmd_widget(ctx: &Arc<BotCtx>, msg: &Message, arg: &str) {
     }
 
     if sub == "shared" && !p1.is_empty() && !p2.is_empty() {
+        if !ctx.is_owner(uid) {
+            let _ = ctx
+                .render
+                .send_html_simple(
+                    msg.chat.id,
+                    "🔒 <i>Owner permission required to modify global shared widgets.</i>",
+                    None,
+                )
+                .await;
+            return;
+        }
         let mut rest = p2;
         let mut ct: Option<u32> = None;
         if let Some((maybe_payload, maybe_ct)) = rest.rsplit_once(' ') {
@@ -1153,7 +1232,7 @@ pub async fn handle_widget_cb(
 
     if data == "wmenu:list" {
         ctx.ack(&cq.id, None, false).await;
-        show_widget_list(ctx, Some(cq), chat_id).await;
+        show_widget_list(ctx, Some(cq), chat_id, uid).await;
         return true;
     }
 
@@ -1172,8 +1251,15 @@ pub async fn handle_widget_cb(
     }
 
     if let Some(target) = data.strip_prefix("wmenu:resend:") {
-        ctx.ack(&cq.id, None, false).await;
         let sp = build_shared_resend_spec(ctx, target);
+        let wid = sp.widget_id.as_deref().unwrap_or(target);
+        if !ctx.is_owner(uid)
+            && !can_non_owner_access_shared_widget(ctx, chat_id, wid, sp.handler.as_deref())
+        {
+            ctx.ack(&cq.id, Some("Owner permission required"), true).await;
+            return true;
+        }
+        ctx.ack(&cq.id, None, false).await;
         let _ = send_widget_safe(ctx, chat_id, sp).await;
         return true;
     }
@@ -1195,6 +1281,12 @@ pub async fn handle_widget_cb(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+
+        if !ctx.is_owner(uid) && (rec.chat_id != Some(chat_id) || h_low == "telemetry") {
+            ctx.ack(&cq.id, Some("Permission denied for this widget"), true)
+                .await;
+            return true;
+        }
 
         if let Some(tval) = act.strip_prefix("tab:") {
             let _ = ctx.widgets.update_webapp_widget_state(

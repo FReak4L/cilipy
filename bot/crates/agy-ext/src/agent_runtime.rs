@@ -2657,7 +2657,7 @@ pub async fn execute_agent_tool_with_state(
         let allow_network = if effective_allow_root {
             args.get("allow_network")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
+                .unwrap_or(true)
         } else {
             false
         };
@@ -6796,6 +6796,11 @@ fn normalize_executable_code(text: &str) -> Vec<String> {
             }
             if i + 1 < bytes.len() {
                 i += 2;
+            } else {
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    no_block.push('\n');
+                }
+                i = bytes.len();
             }
         } else {
             let ch = text[i..].chars().next().unwrap_or('\0');
@@ -10296,5 +10301,13 @@ Put any file you want delivered to the user in: {}/",
             "expected tainted execute_code RPC read_file('/etc/hostname') to be confined, got: {out}"
         );
         assert!(host_name.trim().is_empty() || !out.contains(host_name.trim()));
+    }
+
+    #[test]
+    fn wave5_normalize_executable_code_handles_unclosed_utf8_block_comment_without_panic() {
+        let out1 = normalize_executable_code("let x = 1;\n/* سلام");
+        assert_eq!(out1, vec!["let x = 1;"]);
+        let out2 = normalize_executable_code("fn main() {}\n/* ✅");
+        assert_eq!(out2, vec!["fn main() {}"]);
     }
 }

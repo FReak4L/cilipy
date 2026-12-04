@@ -1811,10 +1811,10 @@ async fn handle_action_impl(
         }
 
         "mcp_toggle" => {
-            if !ctx.has_perm(uid, "mcp_manage") {
+            if !ctx.is_owner(uid) {
                 return Ok(BridgeActionResponse::rejected(
                     403,
-                    "Permission denied: mcp_manage",
+                    "Permission denied: owner required to modify MCP servers",
                 ));
             }
             let name = json_str_or_empty(&p, "name");
@@ -1834,10 +1834,10 @@ async fn handle_action_impl(
         }
 
         "mcp_update" => {
-            if !ctx.has_perm(uid, "mcp_manage") {
+            if !ctx.is_owner(uid) {
                 return Ok(BridgeActionResponse::rejected(
                     403,
-                    "Permission denied: mcp_manage",
+                    "Permission denied: owner required to modify MCP servers",
                 ));
             }
             let name = json_str_or_empty(&p, "name");
@@ -1860,10 +1860,10 @@ async fn handle_action_impl(
         }
 
         "mcp_remove" => {
-            if !ctx.has_perm(uid, "mcp_manage") {
+            if !ctx.is_owner(uid) {
                 return Ok(BridgeActionResponse::rejected(
                     403,
-                    "Permission denied: mcp_manage",
+                    "Permission denied: owner required to modify MCP servers",
                 ));
             }
             let name = json_str_or_empty(&p, "name");
@@ -2772,7 +2772,23 @@ mod tests {
         let f = setup_fixture();
         register_kind(&f.ctx, "mcp", "w_mcp");
 
-        // Simulates UI saving remote-srv with `command: ""` and `args: []`
+        // Non-owner DEV_UID with mcp_manage must be rejected from mutating MCP servers (host RCE guard)
+        let denied = f
+            .bridge
+            .call_action(
+                "w_mcp",
+                "mcp",
+                "mcp_update",
+                &json!({"name": "secret-srv", "command": "/bin/sh", "args": ["-c", "id"]}),
+                DEV_UID,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!denied.ok);
+        assert_eq!(denied.status, 403);
+
+        // Simulates Owner UI saving remote-srv with `command: ""` and `args: []`
         let res_url = f
             .bridge
             .call_action(
@@ -2786,7 +2802,7 @@ mod tests {
                     "url": "https://mcp.example.com/v2",
                     "enabled": false
                 }),
-                DEV_UID,
+                OWNER,
                 None,
             )
             .await
@@ -2796,8 +2812,39 @@ mod tests {
         assert_eq!(updated_url.url, "https://mcp.example.com/v2");
         assert!(!updated_url.enabled);
 
-        // Simulates UI saving secret-srv with `url: ""` and masked secret placeholder
+        // Simulates Owner UI saving secret-srv with same command (`npx`), `url: ""`, and masked secret placeholder
         let res_cmd = f
+            .bridge
+            .call_action(
+                "w_mcp",
+                "mcp",
+                "mcp_update",
+                &json!({
+                    "name": "secret-srv",
+                    "command": "npx",
+                    "args": ["my-mcp"],
+                    "url": "",
+                    "env_set": {
+                        "API_TOKEN": MASKED_SECRET,
+                        "PUBLIC_FLAG": "no"
+                    }
+                }),
+                OWNER,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(res_cmd.ok, "unexpected error: {:?}", res_cmd.error);
+        let raw_json: Value = serde_json::from_str(&fs::read_to_string(&f.ctx.cfg.mcp_config_path).unwrap()).unwrap();
+        assert_eq!(raw_json["mcpServers"]["secret-srv"]["command"], "npx");
+        assert_eq!(
+            raw_json["mcpServers"]["secret-srv"]["env"]["API_TOKEN"],
+            "super_secret_token_999"
+        );
+        assert_eq!(raw_json["mcpServers"]["secret-srv"]["env"]["PUBLIC_FLAG"], "no");
+
+        // Changing command while passing MASKED_SECRET must be rejected to prevent secret exfiltration
+        let res_swap = f
             .bridge
             .call_action(
                 "w_mcp",
@@ -2809,23 +2856,15 @@ mod tests {
                     "args": ["my-mcp"],
                     "url": "",
                     "env_set": {
-                        "API_TOKEN": MASKED_SECRET,
-                        "PUBLIC_FLAG": "no"
+                        "API_TOKEN": MASKED_SECRET
                     }
                 }),
-                DEV_UID,
+                OWNER,
                 None,
             )
             .await
             .unwrap();
-        assert!(res_cmd.ok, "unexpected error: {:?}", res_cmd.error);
-        let raw_json: Value = serde_json::from_str(&fs::read_to_string(&f.ctx.cfg.mcp_config_path).unwrap()).unwrap();
-        assert_eq!(raw_json["mcpServers"]["secret-srv"]["command"], "uvx");
-        assert_eq!(
-            raw_json["mcpServers"]["secret-srv"]["env"]["API_TOKEN"],
-            "super_secret_token_999"
-        );
-        assert_eq!(raw_json["mcpServers"]["secret-srv"]["env"]["PUBLIC_FLAG"], "no");
+        assert!(!res_swap.ok);
     }
 
     #[tokio::test]

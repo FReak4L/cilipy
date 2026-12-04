@@ -70,20 +70,37 @@ impl HitlBroker {
         (req_id, rx)
     }
 
-    /// Wait up to `timeout` for Owner resolution, automatically cleaning up on timeout.
+    /// Wait up to `timeout` for Owner resolution, automatically cleaning up on timeout OR future cancellation.
     pub async fn wait_for(
         &self,
         req_id: &str,
         rx: oneshot::Receiver<HitlDecision>,
         timeout: Duration,
     ) -> HitlDecision {
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(dec)) => dec,
-            _ => {
-                self.pending.remove(req_id);
-                HitlDecision::TimedOut
+        struct PendingDropGuard<'a> {
+            pending: &'a DashMap<String, PendingHitl>,
+            req_id: &'a str,
+            armed: bool,
+        }
+        impl Drop for PendingDropGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pending.remove(self.req_id);
+                }
             }
         }
+        let mut guard = PendingDropGuard {
+            pending: &self.pending,
+            req_id,
+            armed: true,
+        };
+        let decision = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(dec)) => dec,
+            _ => HitlDecision::TimedOut,
+        };
+        guard.armed = false;
+        self.pending.remove(req_id);
+        decision
     }
 
     /// Called by Telegram Owner callback handler (`mcpgw:hitl:once|sess|no:<req_id>`).
@@ -91,12 +108,14 @@ impl HitlBroker {
         let Some((_, entry)) = self.pending.remove(req_id) else {
             return false;
         };
+        let now = Instant::now();
+        self.session_grants.retain(|_, (exp, _)| now < *exp);
         if decision == HitlDecision::AllowSession {
             let mut grant = self
                 .session_grants
                 .entry(entry.principal_id)
-                .or_insert_with(|| (Instant::now() + Duration::from_secs(3600), HashSet::new()));
-            grant.0 = Instant::now() + Duration::from_secs(3600);
+                .or_insert_with(|| (now + Duration::from_secs(3600), HashSet::new()));
+            grant.0 = now + Duration::from_secs(3600);
             grant.1.insert(entry.tool_name);
         }
         let _ = entry.tx.send(decision);
@@ -121,5 +140,18 @@ mod tests {
         assert_eq!(dec, HitlDecision::AllowSession);
         assert!(broker.has_session_grant("key:dev1", "oh_execute_code"));
         assert!(!broker.has_session_grant("key:dev1", "oh_git_ops"));
+    }
+
+    #[tokio::test]
+    async fn hitl_broker_cleans_up_pending_entry_when_wait_future_is_dropped() {
+        let broker = HitlBroker::new();
+        let (id, rx) = broker.create_request("key:drop", "oh_execute_code");
+        assert_eq!(broker.pending_count(), 1);
+        {
+            let fut = broker.wait_for(&id, rx, Duration::from_secs(60));
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(10), fut).await;
+        }
+        assert_eq!(broker.pending_count(), 0);
     }
 }

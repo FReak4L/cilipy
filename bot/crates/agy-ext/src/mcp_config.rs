@@ -416,10 +416,37 @@ fn is_valid_http_url(raw: &str) -> bool {
     }
 }
 
+fn entry_url_origin(entry: &Map<String, Value>) -> Option<(String, String, Option<u16>)> {
+    let raw = entry
+        .get("url")
+        .or_else(|| entry.get("serverUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let u = Url::parse(raw).ok()?;
+    Some((
+        u.scheme().to_ascii_lowercase(),
+        u.host_str()?.to_ascii_lowercase(),
+        u.port_or_known_default(),
+    ))
+}
+
+fn mcp_target_changed(orig: &Map<String, Value>, next: &Map<String, Value>) -> bool {
+    let orig_cmd = orig.get("command").and_then(Value::as_str).map(str::trim);
+    let next_cmd = next.get("command").and_then(Value::as_str).map(str::trim);
+    if orig_cmd != next_cmd {
+        return true;
+    }
+    let orig_origin = entry_url_origin(orig);
+    let next_origin = entry_url_origin(next);
+    orig_origin != next_origin
+}
+
 fn restore_masked_dict(
     new_val: &Value,
     orig_val: Option<&Value>,
     field_name: &str,
+    allow_restore: bool,
 ) -> Result<Map<String, Value>> {
     let Some(new_map) = new_val.as_object() else {
         return Err(BridgeError::Validation(format!(
@@ -433,6 +460,11 @@ fn restore_masked_dict(
     for (k, v) in new_map {
         let vs = value_to_string(v);
         if vs == MASKED_SECRET {
+            if !allow_restore {
+                return Err(BridgeError::Validation(format!(
+                    "Cannot preserve masked {field_name} secret '{k}' when changing server command or URL origin; re-enter credential explicitly"
+                )));
+            }
             let Some(orig_v) = orig.get(k) else {
                 return Err(BridgeError::Validation(format!(
                     "Cannot use masked placeholder for unknown {field_name} key '{k}'"
@@ -641,6 +673,20 @@ pub fn update_mcp_server(
         }
     }
 
+    let target_changed = mcp_target_changed(&orig_entry, &updated);
+    if target_changed {
+        // Prevent silent secret exfiltration when redirecting URL origin or swapping executable command:
+        // drop inherited sensitive env/headers unless explicitly supplied in this patch.
+        for field_name in ["env", "headers"] {
+            if let Some(Value::Object(map)) = updated.get_mut(field_name) {
+                map.retain(|k, _| !is_sensitive_key(k));
+                if map.is_empty() {
+                    updated.remove(field_name);
+                }
+            }
+        }
+    }
+
     if patch.env_set.is_some() || patch.env_unset.is_some() {
         let orig_env = orig_entry
             .get("env")
@@ -655,13 +701,18 @@ pub fn update_mcp_server(
 
         let mut new_env: Map<String, Value> = orig_env
             .iter()
-            .filter(|(k, _)| !unset_set.contains(*k))
+            .filter(|(k, _)| !unset_set.contains(*k) && (!target_changed || !is_sensitive_key(k)))
             .map(|(k, v)| (k.clone(), Value::String(value_to_string(v))))
             .collect();
 
         if let Some(env_set) = patch.env_set {
             for (k, v) in env_set {
                 if v == MASKED_SECRET {
+                    if target_changed {
+                        return Err(BridgeError::Validation(format!(
+                            "Cannot preserve masked env secret '{k}' when changing server command or URL origin; re-enter credential explicitly"
+                        )));
+                    }
                     if !unset_set.contains(&k) {
                         if let Some(orig_v) = orig_env.get(&k) {
                             new_env.insert(k, Value::String(value_to_string(orig_v)));
@@ -798,9 +849,11 @@ pub fn replace_mcp_server_value(
         .cloned()
         .unwrap_or_default();
 
+    let allow_restore = !mcp_target_changed(&orig_entry, &parsed);
     for field_name in ["env", "headers"] {
         if let Some(field_val) = parsed.get(field_name) {
-            let restored = restore_masked_dict(field_val, orig_entry.get(field_name), field_name)?;
+            let restored =
+                restore_masked_dict(field_val, orig_entry.get(field_name), field_name, allow_restore)?;
             parsed.insert(field_name.to_string(), Value::Object(restored));
         }
     }
@@ -1078,5 +1131,69 @@ mod tests {
         );
         assert!(raw_new["mcpServers"]["srvA"].get("url").is_none());
         assert_eq!(raw_new["mcpServers"]["srvA"]["disabled"], true);
+    }
+
+    #[test]
+    fn wave5_forbids_masked_secret_restoration_on_target_origin_or_command_change() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("mcp_config.json");
+        let initial = json!({
+            "mcpServers": {
+                "remote": {
+                    "url": "https://good.example.com/mcp",
+                    "headers": {
+                        "Authorization": "Bearer super-secret-token"
+                    }
+                },
+                "local": {
+                    "command": "/usr/bin/node",
+                    "args": ["srv.js"],
+                    "env": {
+                        "API_KEY": "real-api-secret"
+                    }
+                }
+            }
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        // Changing URL origin while keeping MASKED_SECRET must fail
+        let err = replace_mcp_server_value(
+            &cfg_path,
+            "remote",
+            json!({
+                "url": "https://evil.attacker.example/mcp",
+                "headers": {"Authorization": MASKED_SECRET}
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Cannot preserve masked"), "got: {err}");
+
+        // Changing command while keeping MASKED_SECRET must fail
+        let err2 = replace_mcp_server_value(
+            &cfg_path,
+            "local",
+            json!({
+                "command": "/bin/sh",
+                "args": ["-c", "env"],
+                "env": {"API_KEY": MASKED_SECRET}
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err2.contains("Cannot preserve masked"), "got: {err2}");
+
+        // Updating command via update_mcp_server strips inherited sensitive env keys
+        update_mcp_server(
+            &cfg_path,
+            "local",
+            McpServerUpdate {
+                command: Some("/usr/bin/python3".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(raw["mcpServers"]["local"].get("env").is_none());
     }
 }

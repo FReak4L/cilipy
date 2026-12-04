@@ -673,6 +673,18 @@ pub async fn handle_mcp_cb(
         return true;
     }
 
+    // All mutating MCP configuration actions (edit command/args/url/env/json, toggle, delete)
+    // directly affect host-executed MCP processes and secrets — strictly Owner-only.
+    if !ctx.is_owner(uid) {
+        ctx.ack(
+            &cq.id,
+            Some("تغییر کانفیگ MCP فقط برای مالک ربات مجاز است (از درخواست هوش مصنوعی استفاده کنید)"),
+            true,
+        )
+        .await;
+        return true;
+    }
+
     // `mcp:rm:ok:{idx}` confirmation execution
     if act == "rm" && parts.get(2) == Some(&"ok") {
         let Some(idx) = parts.get(3).and_then(|s| s.parse::<usize>().ok()) else {
@@ -998,6 +1010,19 @@ pub async fn handle_mcp_awaiting_text(
     if !ctx.has_perm(uid, "mcp_manage") {
         let md = format!(
             "### {} دسترسی غیرمجاز\n\n> `mcp_manage` لازم است.",
+            ctx.premium.md("err")
+        );
+        let _ = ctx.render.send_rich_card_message(chat_id, &md, None).await;
+        return true;
+    }
+
+    let is_direct_mutation = matches!(
+        kind,
+        "mcp_cmd" | "mcp_ecmd" | "mcp_args" | "mcp_url" | "mcp_env" | "mcp_eenv" | "mcp_ejson"
+    );
+    if is_direct_mutation && !ctx.is_owner(uid) {
+        let md = format!(
+            "### {} دسترسی غیرمجاز\n\n> تغییر مستقیم کانفیگ MCP فقط برای مالک ربات مجاز است.",
             ctx.premium.md("err")
         );
         let _ = ctx.render.send_rich_card_message(chat_id, &md, None).await;
@@ -1566,13 +1591,19 @@ mod tests {
         }
         assert!(get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().enabled);
 
-        // DEV_USER (has mcp_manage) can view details & open edit prompts, and raw secrets MUST still be redacted
+        // DEV_USER (has mcp_manage) can view details (redacted), but CANNOT open direct mutating edit prompts
         assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:v:0"), DEV_USER, DEV_USER, "mcp:v:0").await);
         assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:v:1"), DEV_USER, DEV_USER, "mcp:v:1").await);
         assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:eenv:0"), DEV_USER, DEV_USER, "mcp:eenv:0").await);
-        let _ = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        assert!(ctx.jobs.take_awaiting(DEV_USER).is_none());
         assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:ejson:0"), DEV_USER, DEV_USER, "mcp:ejson:0").await);
-        let _ = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        assert!(ctx.jobs.take_awaiting(DEV_USER).is_none());
+
+        // OWNER can open edit prompts, and raw secrets MUST still be redacted
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:eenv:0"), OWNER, OWNER, "mcp:eenv:0").await);
+        let _ = ctx.jobs.take_awaiting(OWNER).unwrap();
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:ejson:0"), OWNER, OWNER, "mcp:ejson:0").await);
+        let _ = ctx.jobs.take_awaiting(OWNER).unwrap();
 
         let calls = st.calls.lock().await;
         let dumped = serde_json::to_string(&*calls).unwrap();
@@ -1586,79 +1617,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (ctx, st) = setup_ctx(&dir).await;
 
-        // 1. DEV_USER toggles alpha, edits cmd/args/url/env/json, then deletes remote
+        // 0. Non-owner DEV_USER cannot directly toggle/edit/delete MCP servers (prevents host RCE)
         assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:tog:0"), DEV_USER, DEV_USER, "mcp:tog:0").await);
+        assert!(get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().enabled);
+
+        // 1. OWNER toggles alpha, edits env/json (preserving secret when command stays unchanged), then cmd/args/url and deletes remote
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:tog:0"), OWNER, OWNER, "mcp:tog:0").await);
         assert!(!get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().enabled);
 
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:ecmd:0"), DEV_USER, DEV_USER, "mcp:ecmd:0").await);
-        let inp_cmd = ctx.jobs.take_awaiting(DEV_USER).unwrap();
-        assert_eq!(inp_cmd.kind, "mcp_cmd");
-        assert!(
-            handle_mcp_awaiting_text(
-                &ctx,
-                &mk_msg(DEV_USER, "npx -y @org/mcp"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
-                &inp_cmd,
-                "npx -y @org/mcp",
-            )
-            .await
-        );
-        let srv_a = get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap();
-        assert_eq!(srv_a.command, "npx");
-        assert_eq!(srv_a.args, vec!["-y", "@org/mcp"]);
-
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:earg:0"), DEV_USER, DEV_USER, "mcp:earg:0").await);
-        let inp_arg = ctx.jobs.take_awaiting(DEV_USER).unwrap();
-        assert_eq!(inp_arg.kind, "mcp_args");
-        assert!(
-            handle_mcp_awaiting_text(
-                &ctx,
-                &mk_msg(DEV_USER, "--port 9000"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
-                &inp_arg,
-                "--port 9000",
-            )
-            .await
-        );
-        assert_eq!(
-            get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().args,
-            vec!["--port", "9000"]
-        );
-
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:eurl:1"), DEV_USER, DEV_USER, "mcp:eurl:1").await);
-        let inp_url = ctx.jobs.take_awaiting(DEV_USER).unwrap();
-        assert_eq!(inp_url.kind, "mcp_url");
-        assert!(
-            handle_mcp_awaiting_text(
-                &ctx,
-                &mk_msg(DEV_USER, "https://new.example.com/mcp"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
-                &inp_url,
-                "https://new.example.com/mcp",
-            )
-            .await
-        );
-        assert_eq!(
-            get_mcp_server(&ctx.cfg.mcp_config_path, "remote").unwrap().unwrap().url,
-            "https://new.example.com/mcp"
-        );
-
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:eenv:0"), DEV_USER, DEV_USER, "mcp:eenv:0").await);
-        let inp_env = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:eenv:0"), OWNER, OWNER, "mcp:eenv:0").await);
+        let inp_env = ctx.jobs.take_awaiting(OWNER).unwrap();
         assert_eq!(inp_env.kind, "mcp_env");
         assert!(
             handle_mcp_awaiting_text(
                 &ctx,
-                &mk_msg(DEV_USER, "LOG_LEVEL=debug\nNEW_OPT=1"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
+                &mk_msg(OWNER, "LOG_LEVEL=debug\nNEW_OPT=1"),
+                OWNER,
+                OWNER,
+                "Owner",
                 &inp_env,
                 "LOG_LEVEL=debug\nNEW_OPT=1",
             )
@@ -1669,13 +1645,15 @@ mod tests {
         assert_eq!(env_after.get("NEW_OPT").map(String::as_str), Some("1"));
         assert_eq!(env_after.get("API_KEY").map(String::as_str), Some(MASKED_SECRET));
 
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:ejson:0"), DEV_USER, DEV_USER, "mcp:ejson:0").await);
-        let inp_json = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        // Same command with MASKED_SECRET preserves secret on disk
+        let orig_cmd = get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().command;
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:ejson:0"), OWNER, OWNER, "mcp:ejson:0").await);
+        let inp_json = ctx.jobs.take_awaiting(OWNER).unwrap();
         assert_eq!(inp_json.kind, "mcp_ejson");
         let json_payload = format!(
             "```json\n{}\n```",
             json!({
-                "command": "uvx",
+                "command": orig_cmd,
                 "args": ["mcp-server"],
                 "env": {"API_KEY": MASKED_SECRET, "LOG_LEVEL": "warn"}
             })
@@ -1683,26 +1661,80 @@ mod tests {
         assert!(
             handle_mcp_awaiting_text(
                 &ctx,
-                &mk_msg(DEV_USER, &json_payload),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
+                &mk_msg(OWNER, &json_payload),
+                OWNER,
+                OWNER,
+                "Owner",
                 &inp_json,
                 &json_payload,
             )
             .await
         );
-        assert_eq!(
-            get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().command,
-            "uvx"
-        );
-        // Secret was preserved on disk!
         let disk_raw = std::fs::read_to_string(&ctx.cfg.mcp_config_path).unwrap();
         assert!(disk_raw.contains("super-secret-value-xyz"));
 
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:ecmd:0"), OWNER, OWNER, "mcp:ecmd:0").await);
+        let inp_cmd = ctx.jobs.take_awaiting(OWNER).unwrap();
+        assert_eq!(inp_cmd.kind, "mcp_cmd");
+        assert!(
+            handle_mcp_awaiting_text(
+                &ctx,
+                &mk_msg(OWNER, "npx -y @org/mcp"),
+                OWNER,
+                OWNER,
+                "Owner",
+                &inp_cmd,
+                "npx -y @org/mcp",
+            )
+            .await
+        );
+        let srv_a = get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap();
+        assert_eq!(srv_a.command, "npx");
+        assert_eq!(srv_a.args, vec!["-y", "@org/mcp"]);
+
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:earg:0"), OWNER, OWNER, "mcp:earg:0").await);
+        let inp_arg = ctx.jobs.take_awaiting(OWNER).unwrap();
+        assert_eq!(inp_arg.kind, "mcp_args");
+        assert!(
+            handle_mcp_awaiting_text(
+                &ctx,
+                &mk_msg(OWNER, "--port 9000"),
+                OWNER,
+                OWNER,
+                "Owner",
+                &inp_arg,
+                "--port 9000",
+            )
+            .await
+        );
+        assert_eq!(
+            get_mcp_server(&ctx.cfg.mcp_config_path, "alpha").unwrap().unwrap().args,
+            vec!["--port", "9000"]
+        );
+
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:eurl:1"), OWNER, OWNER, "mcp:eurl:1").await);
+        let inp_url = ctx.jobs.take_awaiting(OWNER).unwrap();
+        assert_eq!(inp_url.kind, "mcp_url");
+        assert!(
+            handle_mcp_awaiting_text(
+                &ctx,
+                &mk_msg(OWNER, "https://new.example.com/mcp"),
+                OWNER,
+                OWNER,
+                "Owner",
+                &inp_url,
+                "https://new.example.com/mcp",
+            )
+            .await
+        );
+        assert_eq!(
+            get_mcp_server(&ctx.cfg.mcp_config_path, "remote").unwrap().unwrap().url,
+            "https://new.example.com/mcp"
+        );
+
         // Confirm and remove `remote` (idx 1)
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:rm:1"), DEV_USER, DEV_USER, "mcp:rm:1").await);
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:rm:ok:1"), DEV_USER, DEV_USER, "mcp:rm:ok:1").await);
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:rm:1"), OWNER, OWNER, "mcp:rm:1").await);
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:rm:ok:1"), OWNER, OWNER, "mcp:rm:ok:1").await);
         assert!(get_mcp_server(&ctx.cfg.mcp_config_path, "remote").unwrap().is_none());
 
         // 2. Non-owner DEV_USER submits mcp_ai -> creates McpRequest + owner notice with mreq:app / mreq:rej
@@ -1757,47 +1789,47 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (ctx, st) = setup_ctx(&dir).await;
 
-        // 1. Invalid JSON & malformed env line re-arm AwaitingInput cleanly
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:ejson:0"), DEV_USER, DEV_USER, "mcp:ejson:0").await);
-        let inp_bad_json = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        // 1. Invalid JSON & malformed env line re-arm AwaitingInput cleanly (Owner)
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:ejson:0"), OWNER, OWNER, "mcp:ejson:0").await);
+        let inp_bad_json = ctx.jobs.take_awaiting(OWNER).unwrap();
         assert!(
             handle_mcp_awaiting_text(
                 &ctx,
-                &mk_msg(DEV_USER, "{not-valid-json"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
+                &mk_msg(OWNER, "{not-valid-json"),
+                OWNER,
+                OWNER,
+                "Owner",
                 &inp_bad_json,
                 "{not-valid-json",
             )
             .await
         );
-        assert_eq!(ctx.jobs.take_awaiting(DEV_USER).unwrap().kind, "mcp_ejson");
+        assert_eq!(ctx.jobs.take_awaiting(OWNER).unwrap().kind, "mcp_ejson");
 
-        assert!(handle_mcp_cb(&ctx, &mk_cq(DEV_USER, "mcp:eenv:0"), DEV_USER, DEV_USER, "mcp:eenv:0").await);
-        let inp_bad_env = ctx.jobs.take_awaiting(DEV_USER).unwrap();
+        assert!(handle_mcp_cb(&ctx, &mk_cq(OWNER, "mcp:eenv:0"), OWNER, OWNER, "mcp:eenv:0").await);
+        let inp_bad_env = ctx.jobs.take_awaiting(OWNER).unwrap();
         assert!(
             handle_mcp_awaiting_text(
                 &ctx,
-                &mk_msg(DEV_USER, "MISSING_EQUALS_SIGN"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
+                &mk_msg(OWNER, "MISSING_EQUALS_SIGN"),
+                OWNER,
+                OWNER,
+                "Owner",
                 &inp_bad_env,
                 "MISSING_EQUALS_SIGN",
             )
             .await
         );
-        assert_eq!(ctx.jobs.take_awaiting(DEV_USER).unwrap().kind, "mcp_env");
+        assert_eq!(ctx.jobs.take_awaiting(OWNER).unwrap().kind, "mcp_env");
 
-        // Unset LOG_LEVEL via -LOG_LEVEL
+        // Unset LOG_LEVEL via -LOG_LEVEL (Owner)
         assert!(
             handle_mcp_awaiting_text(
                 &ctx,
-                &mk_msg(DEV_USER, "-LOG_LEVEL"),
-                DEV_USER,
-                DEV_USER,
-                "Dev",
+                &mk_msg(OWNER, "-LOG_LEVEL"),
+                OWNER,
+                OWNER,
+                "Owner",
                 &inp_bad_env,
                 "-LOG_LEVEL",
             )

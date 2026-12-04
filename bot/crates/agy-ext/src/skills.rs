@@ -312,7 +312,7 @@ pub fn parse_skill_frontmatter(text: &str) -> (Map<String, Value>, String) {
     if after_marker < clean.len() && !clean[after_marker..].starts_with('\n') {
         return (Map::new(), clean);
     }
-    let fm_slice = &clean[4..end_idx];
+    let fm_slice = if end_idx >= 4 { &clean[4..end_idx] } else { "" };
     let fm_lines: Vec<&str> = fm_slice.lines().collect();
     let (meta, _) = parse_yaml_block(&fm_lines, 0, 0);
     let body = clean[after_marker..].trim_start_matches('\n').to_string();
@@ -1635,5 +1635,16 @@ for raw in sys.stdin:
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_handles_empty_frontmatter_without_panic() {
+        let (meta1, body1) = parse_skill_frontmatter("---\n---\n# Hello\n");
+        assert!(meta1.is_empty());
+        assert_eq!(body1, "# Hello\n");
+
+        let (meta2, body2) = parse_skill_frontmatter("---\n---");
+        assert!(meta2.is_empty());
+        assert_eq!(body2, "");
     }
 }

@@ -36,6 +36,10 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^(cilipy-)?v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+              echo "ERROR: Invalid release tag format: ${INPUT_TAG}" >&2
+              exit 1
+            fi
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
             exit 0
@@ -65,21 +69,24 @@ jobs:
     name: Build Linux Release & Checksums
     needs: resolve-tag
     if: needs.resolve-tag.outputs.should_run == 'true'
+    concurrency:
+      group: release-publish-${{ needs.resolve-tag.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.resolve-tag.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bot
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Build release binary
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release --manifest-path bot/Cargo.toml
+        run: |
+          cargo update --workspace --manifest-path bot/Cargo.toml
+          cargo build --release --locked --manifest-path bot/Cargo.toml
       - name: Package release assets
         run: |
           mkdir -p dist-release
@@ -94,17 +101,26 @@ jobs:
           TAG_NAME: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            HAS_SUMS="$(gh release view "$TAG_NAME" --json assets -q '[.assets[].name] | any(. == "SHA256SUMS.txt")' || echo false)"
+            if [ "$HAS_SUMS" = "true" ]; then
+              echo "Release ${TAG_NAME} already has published SHA256SUMS.txt — refusing to overwrite." >&2
+              exit 1
+            fi
+            # Upload both archives first (--clobber safely replaces partial retry artifacts),
+            # then publish SHA256SUMS.txt last as the atomic completion marker.
             gh release upload "$TAG_NAME" \
               dist-release/agy-telegram-linux-x86_64.tar.gz \
               dist-release/cilipy-rules-skills.tar.gz \
-              dist-release/SHA256SUMS.txt \
               --clobber
+            gh release upload "$TAG_NAME" \
+              dist-release/SHA256SUMS.txt
           else
             gh release create "$TAG_NAME" \
               dist-release/agy-telegram-linux-x86_64.tar.gz \
               dist-release/cilipy-rules-skills.tar.gz \
-              dist-release/SHA256SUMS.txt \
               --generate-notes
+            gh release upload "$TAG_NAME" \
+              dist-release/SHA256SUMS.txt
           fi
 
   notify-telegram:

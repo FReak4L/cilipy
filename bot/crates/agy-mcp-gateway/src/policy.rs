@@ -121,8 +121,14 @@ impl PolicyEngine {
         }
 
         // 4. Capability checks by risk level & sensitive tool ownership
-        if matches!(tool, "session_handoff_read" | "session_handoff_write")
-            && !principal.is_owner
+        if matches!(
+            tool,
+            "session_list"
+                | "session_handoff_read"
+                | "session_handoff_write"
+                | "session_transcript_list"
+                | "session_transcript_read"
+        ) && !principal.is_owner
             && !principal.allow_root_access
         {
             return PolicyDecision::Deny {
@@ -471,6 +477,29 @@ mod tests {
                 &json!({})
             ),
             PolicyDecision::Deny { ref reason } if reason.contains("owner or root_access")
+        ));
+        // Wave 5 regression: session_list & session_transcript_* require owner or root_access
+        for tool in ["session_list", "session_transcript_list", "session_transcript_read"] {
+            assert!(matches!(
+                eng.evaluate(
+                    &research,
+                    SectionId::Sessions,
+                    tool,
+                    ToolRisk::ReadOnly,
+                    &json!({})
+                ),
+                PolicyDecision::Deny { ref reason } if reason.contains("owner or root_access")
+            ));
+        }
+        assert!(matches!(
+            eng.evaluate(
+                &research,
+                SectionId::Sessions,
+                "session_select",
+                ToolRisk::OwnerAdmin,
+                &json!({"new_session": true})
+            ),
+            PolicyDecision::Deny { .. }
         ));
         let mut root_reader = research.clone();
         root_reader.allow_root_access = true;
