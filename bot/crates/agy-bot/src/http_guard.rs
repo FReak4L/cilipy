@@ -59,33 +59,33 @@ impl HttpGuardState {
 
 /// Extract the effective client IP for rate limiting.
 ///
-/// Forwarding headers (`X-Real-IP`, `X-Forwarded-For`) are ONLY trusted when the direct TCP
-/// peer is loopback (e.g. local nginx reverse proxy), preventing external spoofing.
+/// Forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are ONLY trusted when the direct TCP
+/// peer is loopback (e.g. local nginx/Caddy reverse proxy), preventing external spoofing.
+/// If a forwarding header claims loopback while `X-Forwarded-For` carries a real remote hop,
+/// the rightmost non-loopback `X-Forwarded-For` IP wins so clients cannot forge `X-Real-IP: 127.0.0.1`.
 pub fn extract_client_ip(peer: Option<SocketAddr>, headers: &HeaderMap) -> (String, bool) {
     let is_loopback_peer = peer.map(|a| a.ip().is_loopback()).unwrap_or(true);
     if is_loopback_peer {
-        if let Some(real) = headers
+        let xff_remote = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|xff| {
+                xff.rsplit(',')
+                    .map(str::trim)
+                    .filter_map(|c| c.parse::<IpAddr>().ok())
+                    .find(|ip| !ip.is_loopback())
+            });
+        if let Some(ip) = xff_remote {
+            return (ip.to_string(), false);
+        }
+        if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.parse::<IpAddr>().is_ok())
+            .and_then(|s| s.parse::<IpAddr>().ok())
         {
-            let lb = real.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            return (real.to_string(), lb);
-        }
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            // Rightmost valid non-loopback hop added by our trusted local proxy.
-            for part in xff.rsplit(',') {
-                let candidate = part.trim();
-                if let Ok(ip) = candidate.parse::<IpAddr>() {
-                    if !ip.is_loopback() {
-                        return (ip.to_string(), false);
-                    }
-                }
-            }
+            // Never allow a forwarded `X-Real-IP: 127.0.0.1` header to unlock loopback-only bypasses
+            return (real_ip.to_string(), false);
         }
     }
     match peer {
@@ -206,6 +206,18 @@ mod tests {
             extract_client_ip(Some(remote_peer), &hdrs),
             ("198.51.100.9".to_string(), false)
         );
+
+        // M1 regression: forged X-Real-IP: 127.0.0.1 behind Caddy must NOT bypass loopback guard
+        let mut spoof = HeaderMap::new();
+        spoof.insert("x-real-ip", HeaderValue::from_static("127.0.0.1"));
+        spoof.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.44"));
+        assert_eq!(
+            extract_client_ip(Some(local_peer), &spoof),
+            ("198.51.100.44".to_string(), false)
+        );
+        let mut spoof_only = HeaderMap::new();
+        spoof_only.insert("x-real-ip", HeaderValue::from_static("127.0.0.1"));
+        assert_eq!(extract_client_ip(Some(local_peer), &spoof_only).1, false);
     }
 
     #[tokio::test]

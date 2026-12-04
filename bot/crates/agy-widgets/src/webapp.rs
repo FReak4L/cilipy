@@ -1578,6 +1578,20 @@ async fn handle_widget_shell(
     resp
 }
 
+fn check_private_widget_owner(
+    rec: &crate::store::WebAppWidgetRecord,
+    auth_uid: i64,
+) -> std::result::Result<(), Response> {
+    if rec.shared_widget_id.is_none() {
+        if let Some(cid) = rec.chat_id {
+            if cid > 0 && cid != auth_uid {
+                return Err(json_err(StatusCode::FORBIDDEN, "forbidden_widget_owner"));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_widget_init(
     State(state): State<WebAppState>,
     Path(wid): Path<String>,
@@ -1592,6 +1606,9 @@ async fn handle_widget_init(
     let Some(rec) = state.store.get_webapp_widget(&wid) else {
         return json_err(StatusCode::NOT_FOUND, "not_found");
     };
+    if let Err(resp) = check_private_widget_owner(&rec, auth.uid) {
+        return resp;
+    }
 
     let kind = rec.handler.as_deref().unwrap_or("");
     let rich_state = match state
@@ -1647,6 +1664,9 @@ async fn handle_widget_query(
     let Some(rec) = state.store.get_webapp_widget(&wid) else {
         return json_err(StatusCode::NOT_FOUND, "not_found");
     };
+    if let Err(resp) = check_private_widget_owner(&rec, auth.uid) {
+        return resp;
+    }
 
     let Some(Value::String(data)) = body_obj.get("data") else {
         return json_err(StatusCode::BAD_REQUEST, "invalid_query_data");
@@ -1700,6 +1720,9 @@ async fn handle_widget_action(
     let Some(rec) = state.store.get_webapp_widget(&wid) else {
         return json_err(StatusCode::NOT_FOUND, "not_found");
     };
+    if let Err(resp) = check_private_widget_owner(&rec, auth.uid) {
+        return resp;
+    }
 
     let Some(Value::String(action)) = body_obj.get("action") else {
         return json_err(StatusCode::BAD_REQUEST, "invalid_action");
@@ -1758,7 +1781,7 @@ async fn handle_widget_state(
     req: Request,
 ) -> Response {
     let (headers, body) = req.into_parts();
-    let (_body_obj, _auth) = match parse_auth_body(&state, &headers.headers, body).await {
+    let (_body_obj, auth) = match parse_auth_body(&state, &headers.headers, body).await {
         Ok(v) => v,
         Err((status, err)) => return json_err(status, err),
     };
@@ -1766,6 +1789,9 @@ async fn handle_widget_state(
     let Some(rec) = state.store.get_webapp_widget(&wid) else {
         return json_err(StatusCode::NOT_FOUND, "not_found");
     };
+    if let Err(resp) = check_private_widget_owner(&rec, auth.uid) {
+        return resp;
+    }
 
     Json(json!({
         "ok": true,

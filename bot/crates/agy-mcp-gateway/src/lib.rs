@@ -131,8 +131,10 @@ impl McpGatewayHandle {
 
     /// Build the full Axum [`Router`] (MCP Streamable HTTP + Legacy SSE + OAuth 2.1 + McpGuard).
     pub fn build_router(&self) -> Router {
+        let max_body = self.cfg_store.snapshot().limits.max_body_bytes;
         let base = build_mcp_protocol_router(Arc::clone(&self.runtime))
-            .merge(build_oauth_router(Arc::clone(&self.oauth)));
+            .merge(build_oauth_router(Arc::clone(&self.oauth)))
+            .layer(axum::extract::DefaultBodyLimit::max(max_body));
         apply_mcp_guard(base, Arc::clone(&self.guard))
     }
 
