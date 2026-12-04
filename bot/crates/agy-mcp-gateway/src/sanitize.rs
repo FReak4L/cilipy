@@ -79,13 +79,12 @@ pub fn strip_invisible_unicode(text: &str) -> String {
         .filter(|&c| {
             !matches!(
                 c,
-                '\u{200B}'
-                    | '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{2060}'
-                    | '\u{FEFF}'
+                '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
             )
         })
         .collect()

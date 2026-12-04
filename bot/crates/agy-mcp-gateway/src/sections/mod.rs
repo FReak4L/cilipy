@@ -168,9 +168,9 @@ fn search_v3_defs() -> Vec<(&'static str, &'static str, Value)> {
 
 fn skillhub_defs() -> Vec<(&'static str, ToolRisk, &'static str, Value)> {
     vec![
-        ("skillhub_catalog", ToolRisk::ReadOnly, "Browse the local 4,700+ SkillHub catalog (Superpowers, Anthropic Official Skills, ECC, VoltAgent, wshobson, Composio).", json!({"type":"object","properties":{"source":{"type":"string"},"kind":{"type":"string"},"offset":{"type":"integer","default":0},"limit":{"type":"integer","default":50}}})),
-        ("skillhub_search", ToolRisk::ReadOnly, "Sub-millisecond Rust BM25F/phrase/regex/field-scoped search across 4,700+ skills, agents, commands, rules & prompts.", json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","default":10,"maximum":50}},"required":["query"]})),
-        ("skillhub_get", ToolRisk::ReadOnly, "Read a SkillHub document by exact id or name with optional section or line-range slicing.", json!({"type":"object","properties":{"id":{"type":"string"},"max_chars":{"type":"integer","default":16000},"section":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["id"]})),
+        ("skillhub_catalog", ToolRisk::ReadOnly, "Browse SkillHub catalog: summary matrix + Superpowers/Anthropic roster, or paginated source/kind filter.", json!({"type":"object","properties":{"source":{"type":"string"},"kind":{"type":"string","enum":["skill","agent","command","rule","prompt","doc"]},"mode":{"type":"string","enum":["summary","compact","full"]},"offset":{"type":"integer","default":0},"limit":{"type":"integer","default":25,"maximum":200},"max_tokens":{"type":"integer","default":1200}}})),
+        ("skillhub_search", ToolRisk::ReadOnly, "Search SkillHub (BM25F/phrase/regex/fuzzy). Syntax: terms, +must, -not, \"phrase\", /re/i, pre*, fuz~, mode:analytical|spatial|adversarial|strategic|eq|builder|epistemic, kind:, source:, lines:<300.", json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","default":10,"maximum":50},"mode":{"type":"string","enum":["compact","cards","detailed"],"default":"compact"},"max_tokens":{"type":"integer","default":1200},"snippets":{"type":"integer","minimum":0,"maximum":2},"include_plan":{"type":"boolean","default":false}},"required":["query"]})),
+        ("skillhub_get", ToolRisk::ReadOnly, "Read a SkillHub doc progressively: mode=\"outline\" (TOC+~tok), \"card\", \"summary\" (compressed), or \"full\" with section/sections[]/start_line..end_line.", json!({"type":"object","properties":{"id":{"type":"string"},"mode":{"type":"string","enum":["outline","card","summary","full"],"default":"full"},"max_chars":{"type":"integer","default":8000,"maximum":24000},"max_tokens":{"type":"integer"},"section":{"type":"string"},"sections":{"type":"array","items":{"type":"string"}},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"strip_code":{"type":"boolean","default":false}},"required":["id"]})),
         ("skillhub_sources", ToolRisk::ReadOnly, "List synced SkillHub GitHub repositories, commits, and timestamps.", json!({"type":"object","properties":{}})),
         ("skillhub_stats", ToolRisk::ReadOnly, "Return SkillHub index counts (docs, terms, trigrams, memory, build latency).", json!({"type":"object","properties":{}})),
         ("skillhub_sync", ToolRisk::OwnerAdmin, "Owner-only: pull latest SkillHub repos and rebuild Rust BM25F index.", json!({"type":"object","properties":{"source":{"type":"string"}}})),
@@ -394,11 +394,26 @@ async fn call_skillhub_section(
     match tool {
         "skillhub_catalog" | "skillhub_search" | "skillhub_get" | "skillhub_sources"
         | "skillhub_stats" => {
-            let txt = agy_ext::skill_hub::call_hub_tool(&env.state_dir, tool, &args).await?;
+            let mut clamped_args = args;
+            if tool == "skillhub_get" {
+                if let Some(obj) = clamped_args.as_object_mut() {
+                    if let Some(mc) = obj.get("max_chars").and_then(Value::as_u64) {
+                        obj.insert("max_chars".into(), json!(mc.clamp(500, 24_000)));
+                    }
+                    if let Some(mt) = obj.get("max_tokens").and_then(Value::as_u64) {
+                        obj.insert("max_tokens".into(), json!(mt.clamp(125, 6_000)));
+                    }
+                }
+            }
+            let txt = agy_ext::skill_hub::call_hub_tool(&env.state_dir, tool, &clamped_args).await?;
             Ok(json!({"text": txt}))
         }
         "skillhub_sync" => {
-            let only = args.get("source").and_then(Value::as_str);
+            let only = args
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let reps = agy_ext::skill_hub::sync_sources(&env.state_dir, only)
                 .await
                 .map_err(|e| e.to_string())?;

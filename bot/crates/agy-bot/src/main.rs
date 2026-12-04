@@ -1718,7 +1718,7 @@ async fn dispatch_slash_command(ctx: &Arc<BotCtx>, msg: &Message, raw_text: &str
         "quota" | "telemetry" => Box::pin(handlers_telemetry::cmd_quota(ctx, msg, &arg)).await,
         "parallel" => handlers_parallel::cmd_parallel(ctx, msg, &arg).await,
         "skills" => handlers_skills::cmd_skills(ctx, msg).await,
-        "skillhub" | "hub" => handlers_skillhub::cmd_skillhub(ctx, msg, &arg).await,
+        "skillhub" | "hub" => Box::pin(handlers_skillhub::cmd_skillhub(ctx, msg, &arg)).await,
         "updates" | "fleet" | "sysupdate" => handlers_updates::cmd_updates(ctx, msg, &arg).await,
         "mcp" => handlers_mcp::cmd_mcp(ctx, msg).await,
         "mcpgw" | "mcpgateway" => handlers_mcpgw::cmd_mcpgw(ctx, msg, &arg).await,
