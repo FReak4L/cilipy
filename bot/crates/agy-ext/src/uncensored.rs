@@ -855,6 +855,7 @@ pub(crate) async fn run_uncensored_dev_loop(
     mcp_config: &Path,
     skills_dir: &Path,
     state_dir: &Path,
+    allow_root: bool,
     cancel: watch::Receiver<bool>,
 ) -> std::result::Result<String, String> {
     if !project_dir.is_dir() {
@@ -982,6 +983,8 @@ Rules:\n\
         let mut vopts = crate::code_to_md::VerifyOptions::new(project_dir.to_path_buf());
         vopts.commands = commands.clone();
         vopts.run_tests = run_tests;
+        vopts.allow_root = allow_root;
+        vopts.workspace_root = Some(workspace.to_path_buf());
         let vres = crate::code_to_md::verify_project(&vopts).await?;
 
         // Anti-Goodhart check: warn if >40% of lines vanished on a non-trivial project
@@ -1572,6 +1575,8 @@ pub async fn run_mcp_uncensored_server() -> Result<()> {
                         let p = PathBuf::from(raw_dir);
                         let project_dir = if p.is_absolute() { p } else { workspace.join(p) };
                         let mut opts = crate::code_to_md::VerifyOptions::new(project_dir);
+                        opts.allow_root = true;
+                        opts.workspace_root = Some(workspace.clone());
                         if let Some(arr) = targs.get("commands").and_then(Value::as_array) {
                             opts.commands = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
                         }
@@ -1667,6 +1672,7 @@ pub async fn run_mcp_uncensored_server() -> Result<()> {
                                 &mcp_config,
                                 &skills_dir,
                                 &state_dir,
+                                true,
                                 rx,
                             )
                             .await
