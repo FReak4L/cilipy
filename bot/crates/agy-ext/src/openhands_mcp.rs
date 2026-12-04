@@ -663,10 +663,9 @@ async fn dispatch_tool_call(
             tool_reply(id, out)
         }
         "oh_execute_code" => {
-            // Scope taint and RPC counters strictly to this execute_code invocation so a
-            // search/fetch RPC inside one request cannot permanently taint later requests
-            // or unrelated gateway principals sharing `OpenHandsMcpContext`.
-            let call_state = Arc::new(TurnRuntimeState::new());
+            // Share persistent tool state (read baselines, edit history, task tracker) with
+            // direct OpenHands tools while isolating taint and RPC counters to this invocation.
+            let call_state = Arc::new(ctx.turn_state.fork_isolated_turn());
             let out = execute_agent_tool_with_state("execute_code", targs, &cfg, &call_state).await;
             tool_reply(id, out)
         }

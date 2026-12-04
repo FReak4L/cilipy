@@ -260,14 +260,14 @@ impl AgentTurnConfig {
 #[derive(Default)]
 pub struct TurnRuntimeState {
     /// `(mtime, size)` snapshot captured when `read_file` or a successful edit touches a path.
-    read_baselines: StdMutex<HashMap<PathBuf, (Option<SystemTime>, u64)>>,
+    read_baselines: Arc<StdMutex<HashMap<PathBuf, (Option<SystemTime>, u64)>>>,
     /// OpenHands per-file edit snapshot history for `file_editor(command="undo_edit")` & condenser tracking.
-    edit_history: EditHistory,
+    edit_history: Arc<EditHistory>,
     /// OpenHands structured multi-step plan checklist preserved across context compaction.
-    task_tracker: TaskTracker,
+    task_tracker: Arc<TaskTracker>,
     /// Active contract-first target file path and remaining unfilled `<<<AGY_SLOT:id>>>` markers.
-    active_slot_target: StdMutex<Option<PathBuf>>,
-    open_slots: StdMutex<HashMap<PathBuf, Vec<String>>>,
+    active_slot_target: Arc<StdMutex<Option<PathBuf>>>,
+    open_slots: Arc<StdMutex<HashMap<PathBuf, Vec<String>>>>,
     /// Set once untrusted external content (`web_search`/`fetch_url`) enters this turn (`airlock`).
     tainted: AtomicBool,
     /// Consecutive `CommandGuard` denials (anti-loop breaker).
@@ -279,6 +279,23 @@ pub struct TurnRuntimeState {
 impl TurnRuntimeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an invocation-local turn state that shares persistent tool state
+    /// (`read_baselines`, `edit_history`, `task_tracker`, open slots) while keeping
+    /// taint and per-invocation counters strictly isolated to the current call.
+    pub fn fork_isolated_turn(&self) -> Self {
+        Self {
+            read_baselines: Arc::clone(&self.read_baselines),
+            edit_history: Arc::clone(&self.edit_history),
+            task_tracker: Arc::clone(&self.task_tracker),
+            active_slot_target: Arc::clone(&self.active_slot_target),
+            open_slots: Arc::clone(&self.open_slots),
+            tainted: AtomicBool::new(false),
+            denial_streak: AtomicUsize::new(0),
+            mcp_calls: AtomicUsize::new(0),
+            dirty_since_verify: AtomicBool::new(false),
+        }
     }
 
     pub fn update_file_slots(&self, path: &Path, content: &str) {
@@ -2651,7 +2668,7 @@ pub async fn execute_agent_tool_with_state(
             let mut c = cfg_clone.clone();
             let st = Arc::clone(&state_clone);
             Box::pin(async move {
-                if allow_network && matches!(tool_name.as_str(), "web_search" | "fetch_url") {
+                if allow_network && is_web_or_fetch_rpc(&tool_name, &tool_args) {
                     return "CommandGuard DENIED: web_search/fetch_url cannot be invoked inside a network-enabled execute_code process; rerun with allow_network=false.".to_string();
                 }
                 c.allow_root = effective_allow_root && !st.is_tainted();
@@ -2689,6 +2706,48 @@ pub async fn execute_agent_tool_with_state(
     }
 
     execute_core_agent_tool(name, args, cfg, state).await
+}
+
+/// Returns true when an RPC call inside `execute_code` targets web search/fetch or browser
+/// ingestion (either directly or indirectly via `call_mcp_tool`).
+fn is_web_or_fetch_rpc(tool_name: &str, tool_args: &Value) -> bool {
+    if matches!(tool_name, "web_search" | "fetch_url") {
+        return true;
+    }
+    if tool_name == "call_mcp_tool" {
+        let server = tool_args
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let tool = tool_args
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if server == "search-v3"
+            || server == "browser"
+            || matches!(
+                tool.as_str(),
+                "web_search"
+                    | "search_web_v3"
+                    | "search_all_engines"
+                    | "batch_search"
+                    | "fetch_url"
+                    | "crawl_urls"
+                    | "export_links_txt"
+                    | "browser_open"
+                    | "browser_fast_read"
+                    | "browser_fast_screenshot"
+            )
+            || tool.starts_with("agent_browser_")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Validate interactive `process_manage.write` input before it reaches the PTY so
@@ -3903,7 +3962,7 @@ async fn execute_core_agent_tool(
                     "Error: MCP call budget exceeded ({MAX_MCP_CALLS_PER_TURN} calls per turn). Use gathered data or built-in tools to finish."
                 );
             }
-            if server == "search-v3" {
+            if server.eq_ignore_ascii_case("search-v3") || server.eq_ignore_ascii_case("browser") {
                 state.mark_tainted();
             }
             let timeout = args
@@ -10161,6 +10220,36 @@ Put any file you want delivered to the user in: {}/",
         assert!(validate_pty_write_input("echo\x08hi", true, &guard_ctx).is_err());
         // Complete benign command must pass
         assert!(validate_pty_write_input("echo 'hello world'", true, &guard_ctx).is_ok());
+
+        // Generic call_mcp_tool to search-v3/browser must also be blocked when allow_network=true
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "search-v3", "tool": "fetch_url", "arguments": {"url": "https://example.com"}})
+        ));
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "SEARCH-V3", "tool": "search_web_v3"})
+        ));
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "browser", "tool": "agent_browser_read"})
+        ));
+        assert!(!is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "gortex", "tool": "search"})
+        ));
+
+        // fork_isolated_turn preserves persistent edit_history/baselines while isolating taint
+        let base_state = TurnRuntimeState::new();
+        let fpath = dir.path().join("sample.txt");
+        std::fs::write(&fpath, "v1").unwrap();
+        base_state.record_edit_snapshot(&fpath);
+        std::fs::write(&fpath, "v2").unwrap();
+        let forked = base_state.fork_isolated_turn();
+        forked.mark_tainted();
+        assert!(!base_state.is_tainted(), "forked taint must not leak back to base");
+        assert!(forked.undo_edit(&fpath).is_ok(), "forked state must share edit history");
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "v1");
 
         // Tainted root turn must drop root access inside execute_code RPC calls too
         let cfg = test_cfg(&dir, true, false);

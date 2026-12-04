@@ -409,37 +409,33 @@ fn canonicalize_or_nearest_parent(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let mut norm = PathBuf::new();
+    let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
-            std::path::Component::ParentDir => {
-                norm.pop();
-            }
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
             std::path::Component::CurDir => {}
-            other => norm.push(other.as_os_str()),
-        }
-    }
-    let mut cur = norm.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-    }
-    if cur.exists() {
-        if let Ok(mut base) = std::fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                base.push(part);
+            std::path::Component::ParentDir => {
+                // Resolve existing symlink targets BEFORE applying `..` so
+                // `link/../shot.png` (where `link -> a/b`) resolves to `a/shot.png`.
+                if cur.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
+                cur.pop();
             }
-            return base;
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if cur.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
+            }
         }
     }
-    norm
+    cur
 }
 
 fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::result::Result<PathBuf, String> {
@@ -893,5 +889,16 @@ mod tests {
         let outside_new = out_dir.path().join("should_not_create").join("shot.png");
         assert!(resolve_workspace_file(ws.path(), &outside_new.to_string_lossy(), false).is_err());
         assert!(!out_dir.path().join("should_not_create").exists());
+        // Preserve POSIX symlink semantics before applying `..`
+        #[cfg(unix)]
+        {
+            let nested = ws.path().join("a").join("b");
+            std::fs::create_dir_all(&nested).unwrap();
+            let link_path = ws.path().join("link");
+            std::os::unix::fs::symlink(&nested, &link_path).unwrap();
+            let resolved = resolve_workspace_file(ws.path(), "link/../shot.png", false).unwrap();
+            let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
+            assert_eq!(resolved, ws_canon.join("a").join("shot.png"));
+        }
     }
 }

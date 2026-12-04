@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -221,17 +222,40 @@ class KatanaPipeline:
         )
 
         async with sem:
-            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             deadline = asyncio.get_running_loop().time() + 10.0
             try:
                 safe_url, resolve_entries = await validate_public_url_resolved(record.endpoint)
+                effective_proxy = proxy_url
+                if effective_proxy:
+                    p_scheme = urlparse(effective_proxy).scheme.lower()
+                    if p_scheme == "socks5h":
+                        # Force client-side resolution so CURLOPT_RESOLVE pins the IP sent to the SOCKS proxy.
+                        effective_proxy = "socks5://" + effective_proxy[len("socks5h://") :]
+                    elif p_scheme == "socks4a":
+                        effective_proxy = "socks4://" + effective_proxy[len("socks4a://") :]
+                    elif p_scheme not in ("socks5", "socks4") and resolve_entries:
+                        # HTTP/HTTPS proxies resolve hostnames remotely on CONNECT; fail closed on
+                        # hostname targets unless the operator explicitly attests an SSRF-safe proxy.
+                        if os.environ.get("SEARCH_V3_TRUSTED_SSRF_SAFE_PROXY") != "1":
+                            logger.warning(
+                                "[tier-4:katana] Skipping proxied schema enrichment for %s: "
+                                "hostname-resolving proxy cannot enforce pinned DNS.",
+                                safe_url,
+                            )
+                            return
+
+                proxies = (
+                    {"http": effective_proxy, "https": effective_proxy}
+                    if effective_proxy
+                    else None
+                )
                 session_kwargs: dict[str, Any] = {
                     "impersonate": "chrome",
                     "proxies": proxies,
                     "timeout": 10.0,
                     "allow_redirects": False,
                 }
-                if resolve_entries and not proxies and CurlOpt is not None:
+                if resolve_entries and CurlOpt is not None:
                     session_kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve_entries}
                 async with AsyncSession(**session_kwargs) as session:
                     rem = max(0.2, deadline - asyncio.get_running_loop().time())

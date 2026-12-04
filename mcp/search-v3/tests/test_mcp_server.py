@@ -124,6 +124,8 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
 
         self.assertEqual(out.content, b"PINNED_OK")
         self.assertEqual(len(seen_session_kwargs), 2)
+        self.assertIsNotNone(seen_session_kwargs[0].get("cookies"))
+        self.assertIs(seen_session_kwargs[0]["cookies"], seen_session_kwargs[1]["cookies"])
         if CurlOpt is not None:
             self.assertEqual(
                 seen_session_kwargs[0]["curl_options"],
@@ -133,6 +135,20 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
                 seen_session_kwargs[1]["curl_options"],
                 {CurlOpt.RESOLVE: ["hop2.example:443:93.184.216.35"]},
             )
+
+        # Exact byte-cap chunk must stop immediately without requesting another chunk
+        async def _check_exact_cap() -> None:
+            from mcp_server.fetcher import _read_bounded_body
+
+            class _ExactCapStallResp:
+                async def aiter_content(self):
+                    yield b"X" * 32
+                    raise AssertionError("Should not request another chunk after hitting exact max_bytes")
+
+            got = await _read_bounded_body(_ExactCapStallResp(), max_bytes=32)
+            self.assertEqual(got, b"X" * 32)
+
+        asyncio.run(_check_exact_cap())
 
     def test_bounded_body_aborts_producer_and_preserves_charset_and_h2_fallback(self) -> None:
         from mcp_server.fetcher import _curl_get, _read_bounded_body, decode_bounded_html
