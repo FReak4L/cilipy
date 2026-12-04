@@ -448,6 +448,35 @@ async fn handle_as_meta(State(store): State<Arc<OAuthStore>>, headers: HeaderMap
     .into_response()
 }
 
+fn is_safe_redirect_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+            Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+            None => false,
+        },
+        "vscode" | "cursor" => true,
+        _ => false,
+    }
+}
+
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 async fn handle_dcr_register(State(store): State<Arc<OAuthStore>>, body: Bytes) -> Response {
     if !store.cfg_store.snapshot().oauth_enabled {
         return (
@@ -476,13 +505,13 @@ async fn handle_dcr_register(State(store): State<Arc<OAuthStore>>, body: Bytes) 
             .iter()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost") || s.starts_with("vscode://") || s.starts_with("cursor://"))
+            .filter(|s| is_safe_redirect_uri(s))
             .map(str::to_string)
             .collect(),
         Some(Value::String(s)) => s
             .split(',')
             .map(str::trim)
-            .filter(|u| !u.is_empty())
+            .filter(|u| is_safe_redirect_uri(u))
             .map(str::to_string)
             .collect(),
         _ => Vec::new(),
@@ -559,6 +588,9 @@ async fn handle_authorize_get(
     let Some(redirect_uri) = q.redirect_uri.as_deref().filter(|s| !s.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "missing redirect_uri").into_response();
     };
+    if !is_safe_redirect_uri(redirect_uri) {
+        return (StatusCode::BAD_REQUEST, "invalid redirect_uri scheme or host").into_response();
+    }
     if q.code_challenge_method.as_deref() != Some("S256") {
         return (
             StatusCode::BAD_REQUEST,
@@ -630,8 +662,8 @@ async fn handle_authorize_get(
             .await;
     });
 
-    let safe_name = client_name.replace('<', "&lt;").replace('>', "&gt;");
-    let safe_scope = scope.replace('<', "&lt;").replace('>', "&gt;");
+    let safe_name = escape_html_text(&client_name);
+    let safe_scope = escape_html_text(&scope);
     let html = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AGY MCP OAuth 2.1 Approval</title>
@@ -688,6 +720,11 @@ async fn handle_consent_poll(
     match entry.status {
         ConsentStatus::Pending => Json(json!({"status": "pending"})).into_response(),
         ConsentStatus::Approved => {
+            if !is_safe_redirect_uri(&entry.redirect_uri) {
+                drop(entry);
+                store.pending_consents.remove(&req_id);
+                return Json(json!({"status": "expired"})).into_response();
+            }
             let mut u = match url::Url::parse(&entry.redirect_uri) {
                 Ok(u) => u,
                 Err(_) => return Json(json!({"status": "expired"})).into_response(),
@@ -707,6 +744,11 @@ async fn handle_consent_poll(
             Json(json!({"status": "approved", "redirect_to": target})).into_response()
         }
         ConsentStatus::Denied => {
+            if !is_safe_redirect_uri(&entry.redirect_uri) {
+                drop(entry);
+                store.pending_consents.remove(&req_id);
+                return Json(json!({"status": "denied"})).into_response();
+            }
             let mut u = match url::Url::parse(&entry.redirect_uri) {
                 Ok(u) => u,
                 Err(_) => return Json(json!({"status": "denied"})).into_response(),
@@ -990,5 +1032,30 @@ mod tests {
             .expect("valid OAuth access token should verify");
         assert_eq!(princ.auth_kind, AuthKind::OAuth2);
         assert!(princ.has_section(SectionId::Openhands));
+
+        // H4 regression: string redirect_uris with javascript: or spoofed localhost MUST be rejected
+        for bad_redir in [
+            "javascript:alert(1)",
+            "http://localhost.evil.com/cb",
+            "http://127.0.0.1@evil.com/cb",
+        ] {
+            let bad_body = serde_json::to_vec(&json!({
+                "client_name": "EvilClient",
+                "redirect_uris": bad_redir
+            }))
+            .unwrap();
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_body))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "must reject unsafe redirect_uri: {bad_redir}"
+            );
+        }
     }
 }

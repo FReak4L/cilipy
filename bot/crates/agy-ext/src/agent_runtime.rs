@@ -53,8 +53,8 @@ use crate::mcp_client::{global_mcp_pool, redact_secrets_in_text};
 use crate::mcp_config::{get_mcp_server_raw, list_mcp_servers};
 use crate::openhands::{self, EditHistory, TaskTracker};
 use crate::pty_manager::{
-    kill_session, list_sessions, poll_session, start_session, wait_session, write_session,
-    StartPtyRequest,
+    kill_session_for_owner, list_sessions, poll_session_for_owner, start_session,
+    wait_session_for_owner, write_session_for_owner, StartPtyRequest,
 };
 use crate::skills::validate_skill_slug;
 
@@ -239,7 +239,7 @@ pub struct AgentTurnConfig {
     pub mcp_config_path: PathBuf,
     pub skills_dir: PathBuf,
     pub state_dir: PathBuf,
-    /// Persistent multi-turn session key (e.g. `"uncensored_1000000001"`). `None` = one-shot isolated.
+    /// Persistent multi-turn session key (e.g. `"uncensored_5541622063"`). `None` = one-shot isolated.
     pub session_key: Option<String>,
     pub max_steps: usize,
     pub max_tokens: u32,
@@ -260,14 +260,14 @@ impl AgentTurnConfig {
 #[derive(Default)]
 pub struct TurnRuntimeState {
     /// `(mtime, size)` snapshot captured when `read_file` or a successful edit touches a path.
-    read_baselines: StdMutex<HashMap<PathBuf, (Option<SystemTime>, u64)>>,
+    read_baselines: Arc<StdMutex<HashMap<PathBuf, (Option<SystemTime>, u64)>>>,
     /// OpenHands per-file edit snapshot history for `file_editor(command="undo_edit")` & condenser tracking.
-    edit_history: EditHistory,
+    edit_history: Arc<EditHistory>,
     /// OpenHands structured multi-step plan checklist preserved across context compaction.
-    task_tracker: TaskTracker,
+    task_tracker: Arc<TaskTracker>,
     /// Active contract-first target file path and remaining unfilled `<<<AGY_SLOT:id>>>` markers.
-    active_slot_target: StdMutex<Option<PathBuf>>,
-    open_slots: StdMutex<HashMap<PathBuf, Vec<String>>>,
+    active_slot_target: Arc<StdMutex<Option<PathBuf>>>,
+    open_slots: Arc<StdMutex<HashMap<PathBuf, Vec<String>>>>,
     /// Set once untrusted external content (`web_search`/`fetch_url`) enters this turn (`airlock`).
     tainted: AtomicBool,
     /// Consecutive `CommandGuard` denials (anti-loop breaker).
@@ -279,6 +279,23 @@ pub struct TurnRuntimeState {
 impl TurnRuntimeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an invocation-local turn state that shares persistent tool state
+    /// (`read_baselines`, `edit_history`, `task_tracker`, open slots) while keeping
+    /// taint and per-invocation counters strictly isolated to the current call.
+    pub fn fork_isolated_turn(&self) -> Self {
+        Self {
+            read_baselines: Arc::clone(&self.read_baselines),
+            edit_history: Arc::clone(&self.edit_history),
+            task_tracker: Arc::clone(&self.task_tracker),
+            active_slot_target: Arc::clone(&self.active_slot_target),
+            open_slots: Arc::clone(&self.open_slots),
+            tainted: AtomicBool::new(false),
+            denial_streak: AtomicUsize::new(0),
+            mcp_calls: AtomicUsize::new(0),
+            dirty_since_verify: AtomicBool::new(false),
+        }
     }
 
     pub fn update_file_slots(&self, path: &Path, content: &str) {
@@ -1513,7 +1530,7 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
                     "properties": {
                         "code": { "type": "string", "description": "Python 3 script importing agy_tools and printing a concise summary" },
                         "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
-                        "allow_network": { "type": "boolean", "description": "Allow outbound network in script (default true for root_access, false in sandbox)" }
+                        "allow_network": { "type": "boolean", "description": "Allow outbound network in script (default false; only honored for untainted root_access turns)" }
                     },
                     "required": ["code"]
                 }
@@ -2636,17 +2653,25 @@ pub async fn execute_agent_tool_with_state(
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(5, MAX_CODE_EXEC_TIMEOUT_SECS);
-        let allow_network = args
-            .get("allow_network")
-            .and_then(Value::as_bool)
-            .unwrap_or(cfg.allow_root);
+        let effective_allow_root = cfg.allow_root && !state.is_tainted();
+        let allow_network = if effective_allow_root {
+            args.get("allow_network")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
         let cfg_clone = cfg.clone();
         let state_clone = Arc::clone(state);
         let dispatcher: RpcToolDispatcher = Arc::new(move |tool_name, tool_args| {
-            let c = cfg_clone.clone();
+            let mut c = cfg_clone.clone();
             let st = Arc::clone(&state_clone);
             Box::pin(async move {
+                if allow_network && is_web_or_fetch_rpc(&tool_name, &tool_args) {
+                    return "CommandGuard DENIED: web_search/fetch_url cannot be invoked inside a network-enabled execute_code process; rerun with allow_network=false.".to_string();
+                }
+                c.allow_root = effective_allow_root && !st.is_tainted();
                 execute_core_agent_tool(&tool_name, &tool_args, &c, &st).await
             })
         });
@@ -2656,7 +2681,7 @@ pub async fn execute_agent_tool_with_state(
                 code,
                 cwd: &cfg.cwd,
                 workspace_root: &cfg.workspace_root,
-                allow_root: cfg.allow_root,
+                allow_root: effective_allow_root,
                 allow_network,
                 timeout_secs: timeout,
             },
@@ -2681,6 +2706,134 @@ pub async fn execute_agent_tool_with_state(
     }
 
     execute_core_agent_tool(name, args, cfg, state).await
+}
+
+/// Returns true when an RPC call inside `execute_code` targets web search/fetch or browser
+/// ingestion (either directly or indirectly via `call_mcp_tool`).
+fn is_web_or_fetch_rpc(tool_name: &str, tool_args: &Value) -> bool {
+    if matches!(tool_name, "web_search" | "fetch_url") {
+        return true;
+    }
+    if tool_name == "call_mcp_tool" {
+        let server = tool_args
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let tool = tool_args
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if server == "search-v3"
+            || server == "browser"
+            || matches!(
+                tool.as_str(),
+                "web_search"
+                    | "search_web_v3"
+                    | "search_all_engines"
+                    | "batch_search"
+                    | "fetch_url"
+                    | "crawl_urls"
+                    | "export_links_txt"
+                    | "browser_open"
+                    | "browser_fast_read"
+                    | "browser_fast_screenshot"
+            )
+            || tool.starts_with("agent_browser_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate interactive `process_manage.write` input before it reaches the PTY so
+/// fragmented writes, control bytes, backslash line-continuations, and unclosed shell
+/// quotes cannot assemble a forbidden command across multiple writes.
+fn has_unclosed_shell_continuation(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double && !in_backtick => in_single = !in_single,
+            '"' if !in_single && !in_backtick => in_double = !in_double,
+            '`' if !in_single => in_backtick = !in_backtick,
+            _ => {}
+        }
+    }
+    if in_single || in_double || in_backtick || escaped {
+        return true;
+    }
+    let tail = s.trim_end_matches(['\r', '\n', ' ', '\t']);
+    let trailing_bs = tail.chars().rev().take_while(|&c| c == '\\').count();
+    trailing_bs % 2 == 1
+}
+
+fn validate_pty_write_input(
+    input: &str,
+    send_enter: bool,
+    guard_ctx: &CommandGuardContext<'_>,
+) -> std::result::Result<(), String> {
+    if !send_enter {
+        return Err(
+            "CommandGuard DENIED process_manage.write: fragmented PTY writes with send_enter=false are not allowed; send a complete command with send_enter=true.".to_string(),
+        );
+    }
+    if input
+        .bytes()
+        .any(|b| matches!(b, 0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f))
+    {
+        return Err(
+            "CommandGuard DENIED process_manage.write: control characters (backspace/escape/etc.) are not allowed in PTY command input.".to_string(),
+        );
+    }
+    // Collapse intra-write backslash line continuations so split lines are checked as one command.
+    let collapsed = input.replace("\\\r\n", "").replace("\\\n", "");
+    if has_unclosed_shell_continuation(&collapsed) {
+        return Err(
+            "CommandGuard DENIED process_manage.write: trailing backslash or unclosed quote continuation across PTY writes is not allowed; send a complete command in one write.".to_string(),
+        );
+    }
+    let check_cmd = |cmd: &str| -> std::result::Result<(), String> {
+        match evaluate_command(cmd, guard_ctx) {
+            CommandVerdict::Allowed => Ok(()),
+            CommandVerdict::Denied { rule, reason } => {
+                Err(format!("CommandGuard DENIED process_manage.write ({rule}): {reason}"))
+            }
+            CommandVerdict::NeedsApproval { risk, reason, .. } => Err(format!(
+                "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
+            )),
+        }
+    };
+    if !collapsed.trim().is_empty() {
+        check_cmd(&collapsed)?;
+    }
+    for line in input.split(['\n', '\r']) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        check_cmd(line)?;
+    }
+    for line in collapsed.split(['\n', '\r']) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        check_cmd(line)?;
+    }
+    Ok(())
 }
 
 /// Non-recursive core tool dispatcher (callable directly from `execute_code` RPC without future cycles).
@@ -2775,10 +2928,18 @@ async fn execute_core_agent_tool(
                 !cfg.allow_root || args.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
 
             if want_bg {
-                let owner_tag = cfg
+                let owner_tag = match cfg
                     .session_key
-                    .clone()
-                    .unwrap_or_else(|| cfg.engine_id.clone());
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(k) => k.to_string(),
+                    None if cfg.allow_root => cfg.engine_id.clone(),
+                    None => {
+                        return "Permission denied: non-root background/PTY sessions require an isolated caller session_key.".to_string();
+                    }
+                };
                 let req = StartPtyRequest {
                     command: cmd_str.to_string(),
                     cwd: cfg.cwd.clone(),
@@ -2825,10 +2986,24 @@ async fn execute_core_agent_tool(
             let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             let session_id = args.get("session_id").and_then(Value::as_str).unwrap_or("");
             let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let owner_tag = cfg
+            let owner_tag = match cfg
                 .session_key
-                .clone()
-                .unwrap_or_else(|| cfg.engine_id.clone());
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(k) => k.to_string(),
+                None if cfg.allow_root => cfg.engine_id.clone(),
+                None => {
+                    return "Permission denied: non-root process_manage requires an isolated caller session_key.".to_string();
+                }
+            };
+
+            let owner_filter = if cfg.allow_root {
+                None
+            } else {
+                Some(owner_tag.as_str())
+            };
 
             match action {
                 "list" => list_sessions(&cfg.state_dir, &owner_tag).await,
@@ -2836,7 +3011,7 @@ async fn execute_core_agent_tool(
                     if session_id.trim().is_empty() {
                         return "Error: 'session_id' is required for poll/log.".to_string();
                     }
-                    match poll_session(&cfg.state_dir, session_id, lines).await {
+                    match poll_session_for_owner(&cfg.state_dir, session_id, lines, owner_filter).await {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
                     }
@@ -2846,7 +3021,7 @@ async fn execute_core_agent_tool(
                         return "Error: 'session_id' is required for wait.".to_string();
                     }
                     let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(30);
-                    match wait_session(&cfg.state_dir, session_id, timeout, lines).await {
+                    match wait_session_for_owner(&cfg.state_dir, session_id, timeout, lines, owner_filter).await {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
                     }
@@ -2858,7 +3033,27 @@ async fn execute_core_agent_tool(
                     let input = args.get("input").and_then(Value::as_str).unwrap_or("");
                     let send_enter = args.get("send_enter").and_then(Value::as_bool).unwrap_or(true);
                     let ctrl_c = args.get("ctrl_c").and_then(Value::as_bool).unwrap_or(false);
-                    match write_session(&cfg.state_dir, session_id, input, send_enter, ctrl_c).await
+                    if !input.is_empty() {
+                        let guard_ctx = CommandGuardContext {
+                            allow_root: cfg.allow_root,
+                            cwd: &cfg.cwd,
+                            workspace_root: &cfg.workspace_root,
+                            tainted: state.is_tainted(),
+                            interactive: false,
+                        };
+                        if let Err(reason) = validate_pty_write_input(input, send_enter, &guard_ctx) {
+                            return reason;
+                        }
+                    }
+                    match write_session_for_owner(
+                        &cfg.state_dir,
+                        session_id,
+                        input,
+                        send_enter,
+                        ctrl_c,
+                        owner_filter,
+                    )
+                    .await
                     {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
@@ -2868,7 +3063,7 @@ async fn execute_core_agent_tool(
                     if session_id.trim().is_empty() {
                         return "Error: 'session_id' is required for kill.".to_string();
                     }
-                    match kill_session(&cfg.state_dir, session_id).await {
+                    match kill_session_for_owner(&cfg.state_dir, session_id, owner_filter).await {
                         Ok(s) => s,
                         Err(e) => e,
                     }
@@ -3773,7 +3968,7 @@ async fn execute_core_agent_tool(
                     "Error: MCP call budget exceeded ({MAX_MCP_CALLS_PER_TURN} calls per turn). Use gathered data or built-in tools to finish."
                 );
             }
-            if server == "search-v3" {
+            if server.eq_ignore_ascii_case("search-v3") || server.eq_ignore_ascii_case("browser") {
                 state.mark_tainted();
             }
             let timeout = args
@@ -9288,9 +9483,9 @@ hello world
         let obj = arg_object(&o_str, "arguments").unwrap();
         assert_eq!(obj["path"], "src/");
 
-        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/1000000001/588809940/\nPlease improve the file and upload it.";
+        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/5541622063/588809940/\nPlease improve the file and upload it.";
         let outbox = extract_outbox_dir(prompt).expect("outbox extracted");
-        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/1000000001/588809940");
+        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/5541622063/588809940");
         assert!(prompt_expects_file_delivery(prompt));
 
         let td = TempDir::new().unwrap();
@@ -10008,5 +10203,88 @@ Put any file you want delivered to the user in: {}/",
         assert!(extract_slot_markers_from_text(&final_service).is_empty(), "leftover slots:\n{final_service}");
         assert!(final_service.contains("    def add(self, a, b):\n        return a + b"));
         assert!(final_service.contains("    def ok(self, x):\n        return isinstance(x, (int, float))"));
+    }
+
+    #[tokio::test]
+    async fn pty_write_blocks_continuations_and_tainted_rpc_drops_root() {
+        let dir = TempDir::new().unwrap();
+        let guard_ctx = CommandGuardContext {
+            allow_root: true,
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            tainted: false,
+            interactive: false,
+        };
+        // Cross-write backslash continuation must be rejected before reaching PTY
+        assert!(validate_pty_write_input("cat \\", true, &guard_ctx).is_err());
+        // Intra-write backslash continuation assembling hardline credential read must be denied
+        assert!(validate_pty_write_input("cat \\\n/etc/agy-telegram/bot.env", true, &guard_ctx).is_err());
+        // Unclosed quote across writes must be rejected
+        assert!(validate_pty_write_input("cat '/etc/agy-telegram/", true, &guard_ctx).is_err());
+        // Fragmented send_enter=false and control chars must be rejected
+        assert!(validate_pty_write_input("echo hi", false, &guard_ctx).is_err());
+        assert!(validate_pty_write_input("echo\x08hi", true, &guard_ctx).is_err());
+        // Complete benign command must pass
+        assert!(validate_pty_write_input("echo 'hello world'", true, &guard_ctx).is_ok());
+
+        // Generic call_mcp_tool to search-v3/browser must also be blocked when allow_network=true
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "search-v3", "tool": "fetch_url", "arguments": {"url": "https://example.com"}})
+        ));
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "SEARCH-V3", "tool": "search_web_v3"})
+        ));
+        assert!(is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "browser", "tool": "agent_browser_read"})
+        ));
+        assert!(!is_web_or_fetch_rpc(
+            "call_mcp_tool",
+            &json!({"server": "gortex", "tool": "search"})
+        ));
+
+        // fork_isolated_turn preserves persistent edit_history/baselines while isolating taint
+        let base_state = TurnRuntimeState::new();
+        let fpath = dir.path().join("sample.txt");
+        std::fs::write(&fpath, "v1").unwrap();
+        base_state.record_edit_snapshot(&fpath);
+        std::fs::write(&fpath, "v2").unwrap();
+        let forked = base_state.fork_isolated_turn();
+        forked.mark_tainted();
+        assert!(!base_state.is_tainted(), "forked taint must not leak back to base");
+        assert!(forked.undo_edit(&fpath).is_ok(), "forked state must share edit history");
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "v1");
+
+        // Escaped backslash before newline must still check each raw PTY line independently
+        let non_root_guard = CommandGuardContext {
+            allow_root: false,
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            tainted: false,
+            interactive: false,
+        };
+        assert!(validate_pty_write_input("echo ok \\\\\nsudo id", true, &non_root_guard).is_err());
+
+        // Tainted root turn must drop root access inside execute_code RPC calls too
+        let cfg = test_cfg(&dir, true, false);
+        let state = Arc::new(TurnRuntimeState::new());
+        state.mark_tainted();
+        let out = execute_agent_tool_with_state(
+            "execute_code",
+            &json!({
+                "code": "import agy_tools as t\nprint(t.read_file('/etc/hostname'))\n"
+            }),
+            &cfg,
+            &state,
+        )
+        .await;
+        let host_name = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        assert!(
+            out.contains("Permission denied: path escapes workspace"),
+            "expected tainted execute_code RPC read_file('/etc/hostname') to be confined, got: {out}"
+        );
+        assert!(host_name.trim().is_empty() || !out.contains(host_name.trim()));
     }
 }

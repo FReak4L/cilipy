@@ -141,7 +141,7 @@ impl OpenHandsMcpContext {
         self.resolve_scoped_path(args.get("cwd").and_then(Value::as_str), allow_root)
     }
 
-    fn tool_cfg(&self, cwd: PathBuf, allow_root: bool) -> AgentTurnConfig {
+    fn tool_cfg(&self, cwd: PathBuf, allow_root: bool, caller_id: Option<&str>) -> AgentTurnConfig {
         AgentTurnConfig {
             engine_id: "openhands".to_string(),
             model: "openhands-mcp".to_string(),
@@ -154,7 +154,10 @@ impl OpenHandsMcpContext {
             mcp_config_path: self.mcp_config.clone(),
             skills_dir: self.skills_dir.clone(),
             state_dir: self.state_dir.clone(),
-            session_key: None,
+            session_key: caller_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             max_steps: DEFAULT_MAX_AGENT_STEPS,
             max_tokens: 32_768,
             job_timeout_secs: DEFAULT_JOB_TIMEOUT_SECS,
@@ -322,7 +325,7 @@ pub fn openhands_mcp_tools_schema() -> Value {
                     "code": { "type": "string", "description": "Python 3 script importing agy_tools and printing concise output" },
                     "cwd": { "type": "string", "description": "Working directory (default workspace)" },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
-                    "allow_network": { "type": "boolean", "description": "Allow outbound network (default true)" }
+                    "allow_network": { "type": "boolean", "description": "Allow outbound network (default false; only honored for untainted root_access turns)" }
                 },
                 "required": ["code"]
             }
@@ -507,6 +510,16 @@ pub async fn handle_mcp_request_with_privileges(
     ctx: &OpenHandsMcpContext,
     allow_root: bool,
 ) -> Option<Value> {
+    handle_mcp_request_with_caller(req, ctx, allow_root, None).await
+}
+
+/// Handle a single JSON-RPC 2.0 request with explicit caller privilege and per-caller isolation ID.
+pub async fn handle_mcp_request_with_caller(
+    req: &Value,
+    ctx: &OpenHandsMcpContext,
+    allow_root: bool,
+    caller_id: Option<&str>,
+) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -542,7 +555,7 @@ pub async fn handle_mcp_request_with_privileges(
         "tools/call" => {
             let tname = params.get("name").and_then(Value::as_str).unwrap_or("");
             let targs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            dispatch_tool_call(id, tname, &targs, ctx, allow_root).await
+            dispatch_tool_call(id, tname, &targs, ctx, allow_root, caller_id).await
         }
         other => json!({
             "jsonrpc": "2.0",
@@ -608,12 +621,13 @@ async fn dispatch_tool_call(
     targs: &Value,
     ctx: &OpenHandsMcpContext,
     allow_root: bool,
+    caller_id: Option<&str>,
 ) -> Value {
     let cwd = match ctx.resolve_cwd(targs, allow_root) {
         Ok(p) => p,
         Err(e) => return err_text(id, e),
     };
-    let cfg = ctx.tool_cfg(cwd.clone(), allow_root);
+    let cfg = ctx.tool_cfg(cwd.clone(), allow_root, caller_id);
 
     match tname {
         "oh_file_editor" => {
@@ -649,8 +663,10 @@ async fn dispatch_tool_call(
             tool_reply(id, out)
         }
         "oh_execute_code" => {
-            ctx.turn_state.reset_mcp_calls();
-            let out = execute_agent_tool_with_state("execute_code", targs, &cfg, &ctx.turn_state).await;
+            // Share persistent tool state (read baselines, edit history, task tracker) with
+            // direct OpenHands tools while isolating taint and RPC counters to this invocation.
+            let call_state = Arc::new(ctx.turn_state.fork_isolated_turn());
+            let out = execute_agent_tool_with_state("execute_code", targs, &cfg, &call_state).await;
             tool_reply(id, out)
         }
         "oh_pty_start" => {
@@ -741,12 +757,17 @@ async fn dispatch_tool_call(
             }
             let task = prepend_packed_attachments(raw_task, targs, &cwd).await;
             let max_steps = targs.get("max_steps").and_then(Value::as_u64).map(|n| n as usize);
-            let session_key = targs
+            let requested_session_key = targs
                 .get("session_key")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // Gateway callers keep their derived owner key; caller arguments cannot replace it.
+            let session_key = match caller_id {
+                Some(_) => cfg.session_key.clone(),
+                None => requested_session_key,
+            };
             let sys = targs.get("system_prompt").and_then(Value::as_str);
             let timeout_secs = targs
                 .get("timeout_secs")
@@ -913,7 +934,7 @@ async fn dispatch_tool_call(
                             &ctx.workspace,
                             &ctx.mcp_config,
                             &ctx.skills_dir,
-                            None,
+                            cfg.session_key.clone(),
                             allow_root,
                             true,
                             true,
@@ -942,7 +963,7 @@ async fn dispatch_tool_call(
                             &ctx.mcp_config,
                             &ctx.skills_dir,
                             &ctx.state_dir,
-                            None,
+                            cfg.session_key.clone(),
                             allow_root,
                             true,
                             true,

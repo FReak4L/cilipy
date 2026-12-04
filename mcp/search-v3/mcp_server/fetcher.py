@@ -9,9 +9,13 @@ import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
-from curl_cffi.requests import AsyncSession
+try:
+    from curl_cffi import CurlOpt
+except Exception:  # pragma: no cover
+    CurlOpt = None  # type: ignore[assignment]
+from curl_cffi.requests import AsyncSession, Cookies
 from lxml import html as lxml_html
 
 from core.constants import H2_TRANSPORT_ERROR_SIGNATURES
@@ -70,8 +74,11 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -80,39 +87,85 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-async def validate_public_url(url: str) -> str:
-    """Validate HTTP(S) URL syntax and block SSRF to private/loopback/link-local hosts."""
+def _normalize_ascii_host(raw_host: str) -> str:
+    """Convert Unicode/IDN hostnames to ASCII punycode (or keep IP literals) for libcurl CURLOPT_RESOLVE."""
+    cleaned = raw_host.strip().lower().rstrip(".")
+    if not cleaned:
+        raise FetchError("URL missing hostname")
+    try:
+        ipaddress.ip_address(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+    try:
+        ascii_host = cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise FetchError(f"Invalid internationalized hostname: {raw_host!r}") from exc
+    if not ascii_host or any(ord(ch) >= 128 or ch.isspace() for ch in ascii_host):
+        raise FetchError(f"Hostname could not be normalized to ASCII: {raw_host!r}")
+    return ascii_host
+
+
+def _format_resolve_entry(host: str, port: int, ips: list[str]) -> str:
+    formatted = [f"[{ip}]" if ":" in ip else ip for ip in sorted(set(ips))]
+    return f"{host}:{port}:{','.join(formatted)}"
+
+
+async def validate_public_url_resolved(url: str) -> tuple[str, list[str]]:
+    """Validate HTTP(S) URL syntax, normalize IDN hostnames to ASCII, block SSRF to non-public IPs, and return `(url, curl_resolve_entries)`."""
     cleaned = url.strip()
     if not is_valid_http_url(cleaned):
         raise FetchError(f"Invalid or unsupported URL (only public http/https allowed): {url!r}")
     parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").strip().lower()
+    raw_host = (parsed.hostname or "").strip().lower()
+    host = _normalize_ascii_host(raw_host)
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
         raise FetchError(f"Blocked internal/local hostname: {host!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-    # Direct IP literal check
+    # Ensure the request URL uses the exact same ASCII hostname as CURLOPT_RESOLVE
+    if host != raw_host:
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo += f":{parsed.password}"
+            userinfo += "@"
+        host_for_netloc = f"[{host}]" if ":" in host else host
+        netloc = f"{userinfo}{host_for_netloc}"
+        if parsed.port is not None:
+            netloc += f":{parsed.port}"
+        cleaned = urlunparse(parsed._replace(netloc=netloc))
+
+    # Direct IP literal check (already pinned by URL; no DNS lookup needed)
     try:
         ipaddress.ip_address(host)
         if _is_forbidden_ip(host):
             raise FetchError(f"Blocked non-public IP address: {host}")
-        return cleaned
+        return cleaned, []
     except ValueError:
         pass
 
     # DNS resolution check against private / metadata ranges
     try:
         infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
         )
     except socket.gaierror as exc:
         raise FetchError(f"DNS lookup failed for {host!r}: {exc}") from exc
 
-    resolved_ips = {info[4][0] for info in infos if info[4]}
+    resolved_ips = sorted({info[4][0] for info in infos if info[4]})
     if not resolved_ips:
         raise FetchError(f"No IP addresses resolved for {host!r}")
     for ip_str in resolved_ips:
         if _is_forbidden_ip(ip_str):
             raise FetchError(f"Blocked SSRF target {host!r} -> non-public IP {ip_str}")
+    return cleaned, [_format_resolve_entry(host, port, resolved_ips)]
+
+
+async def validate_public_url(url: str) -> str:
+    """Validate HTTP(S) URL syntax and block SSRF to private/loopback/link-local hosts."""
+    cleaned, _ = await validate_public_url_resolved(url)
     return cleaned
 
 
@@ -305,25 +358,203 @@ def _extract_section(markdown: str, section_query: str) -> str:
     return f"[Section {section_query!r} not found. Use headings_only=true to list available sections.]"
 
 
-async def _curl_get(url: str, *, timeout: float) -> Any:
-    """GET via BoringSSL curl_cffi with automatic HTTP/2 -> HTTP/1.1 fallback."""
-    async with AsyncSession(
-        impersonate="chrome124",
-        timeout=timeout,
-        allow_redirects=True,
-        max_redirects=6,
-    ) as session:
+@dataclass(slots=True)
+class _BoundedHttpResponse:
+    url: str
+    status_code: int
+    headers: dict[str, str]
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+
+async def _abort_response(resp: Any) -> None:
+    """Abort an in-flight curl_cffi streaming transfer immediately so huge bodies stop downloading."""
+    quit_ev = getattr(resp, "quit_now", None)
+    if quit_ev is not None and callable(getattr(quit_ev, "set", None)):
         try:
-            return await session.get(url, headers=_CHROME_HEADERS)
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if any(sig in err_msg for sig in H2_TRANSPORT_ERROR_SIGNATURES):
-                return await session.get(
-                    url,
-                    headers=_CHROME_HEADERS,
-                    http_version=HTTP_VERSION_1_1,
+            quit_ev.set()
+        except Exception:
+            pass
+    task = getattr(resp, "astream_task", None)
+    if task is not None and callable(getattr(task, "cancel", None)):
+        try:
+            if not getattr(task, "done", lambda: False)():
+                task.cancel()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+        except BaseException:
+            pass
+    else:
+        aclose = getattr(resp, "aclose", None)
+        if callable(aclose):
+            try:
+                await asyncio.wait_for(aclose(), timeout=1.0)
+            except BaseException:
+                pass
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def decode_bounded_html(raw: bytes, content_type: str = "", response_encoding: str | None = None) -> str:
+    """Decode HTML bytes honoring declared charset/response encoding with safe UTF-8 fallback."""
+    charset = None
+    m = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9._-]+)", content_type or "", re.IGNORECASE)
+    if m:
+        charset = m.group(1).strip()
+    if not charset and response_encoding:
+        charset = str(response_encoding).strip()
+    if charset:
+        try:
+            return raw.decode(charset, errors="replace")
+        except LookupError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+async def _read_bounded_body(
+    resp: Any,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    """Stream response body up to `max_bytes` within `deadline`, aborting early if capped."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        if hasattr(resp, "aiter_content"):
+            aiter = resp.aiter_content().__aiter__()
+            while total < max_bytes:
+                if deadline is not None:
+                    rem_time = deadline - asyncio.get_running_loop().time()
+                    if rem_time <= 0:
+                        raise asyncio.TimeoutError("Response body transfer exceeded total deadline")
+                    try:
+                        chunk = await asyncio.wait_for(aiter.__anext__(), timeout=rem_time)
+                    except StopAsyncIteration:
+                        break
+                else:
+                    try:
+                        chunk = await aiter.__anext__()
+                    except StopAsyncIteration:
+                        break
+                if not chunk:
+                    continue
+                rem = max_bytes - total
+                if rem <= 0:
+                    break
+                if len(chunk) >= rem:
+                    chunks.append(chunk[:rem])
+                    total += rem
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return b"".join(chunks)
+        raw = getattr(resp, "content", b"") or b""
+        return raw[:max_bytes]
+    finally:
+        await _abort_response(resp)
+
+
+async def _curl_get(
+    url: str,
+    *,
+    timeout: float,
+    max_redirects: int = 6,
+    resolve_entries: list[str] | None = None,
+) -> _BoundedHttpResponse:
+    """GET via BoringSSL curl_cffi with DNS-pinned CURLOPT_RESOLVE, domain-scoped cookies, hop-by-hop SSRF validation, total deadline, and H2->H1 fallback."""
+    deadline = asyncio.get_running_loop().time() + float(timeout)
+    if resolve_entries is None:
+        init_rem = deadline - asyncio.get_running_loop().time()
+        if init_rem <= 0:
+            raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {url}")
+        try:
+            current_url, current_resolve = await asyncio.wait_for(
+                validate_public_url_resolved(url), timeout=init_rem
+            )
+        except asyncio.TimeoutError as exc:
+            raise FetchError(f"DNS validation timed out after {timeout:.1f}s for {url}") from exc
+    else:
+        current_url, current_resolve = url, list(resolve_entries)
+    cookie_jar = Cookies()
+    for _ in range(max_redirects + 1):
+        rem_time = deadline - asyncio.get_running_loop().time()
+        if rem_time <= 0:
+            raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {current_url}")
+
+        session_kwargs: dict[str, Any] = {
+            "impersonate": "chrome124",
+            "timeout": timeout,
+            "allow_redirects": False,
+            "cookies": cookie_jar,
+        }
+        if current_resolve and CurlOpt is not None:
+            session_kwargs["curl_options"] = {CurlOpt.RESOLVE: current_resolve}
+
+        async with AsyncSession(**session_kwargs) as session:
+
+            async def _fetch_once(http_ver: Any = None) -> tuple[int, dict[str, str], str, bytes]:
+                kwargs: dict[str, Any] = {"headers": _CHROME_HEADERS, "stream": True}
+                if http_ver is not None:
+                    kwargs["http_version"] = http_ver
+                step_rem = max(0.2, deadline - asyncio.get_running_loop().time())
+                resp = await asyncio.wait_for(session.get(current_url, **kwargs), timeout=step_rem)
+                status = int(resp.status_code)
+                hdrs = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
+                final_u = str(getattr(resp, "url", None) or current_url)
+                # Merge domain/path-scoped cookies from this session into the shared jar
+                # so subsequent eligible redirect hops keep them without leaking cross-origin.
+                sess_cookies = getattr(session, "cookies", None)
+                sess_jar = getattr(sess_cookies, "jar", None)
+                if sess_jar is not None:
+                    for c in sess_jar:
+                        cookie_jar.jar.set_cookie(c)
+                if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                    await _abort_response(resp)
+                    return status, hdrs, final_u, b""
+                body = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES, deadline=deadline)
+                return status, hdrs, final_u, body
+
+            try:
+                status, hdrs, final_u, body = await _fetch_once()
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if any(sig in err_msg for sig in H2_TRANSPORT_ERROR_SIGNATURES):
+                    status, hdrs, final_u, body = await _fetch_once(HTTP_VERSION_1_1)
+                else:
+                    raise
+
+        if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+            next_url = urljoin(current_url, hdrs["location"].strip())
+            dns_rem = deadline - asyncio.get_running_loop().time()
+            if dns_rem <= 0:
+                raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {next_url}")
+            try:
+                current_url, current_resolve = await asyncio.wait_for(
+                    validate_public_url_resolved(next_url), timeout=dns_rem
                 )
-            raise
+            except asyncio.TimeoutError as exc:
+                raise FetchError(
+                    f"Redirect DNS validation timed out after {timeout:.1f}s for {next_url}"
+                ) from exc
+            continue
+
+        return _BoundedHttpResponse(
+            url=final_u,
+            status_code=status,
+            headers=hdrs,
+            content=body,
+        )
+    raise FetchError(f"Too many redirects (>{max_redirects}) for {url}")
 
 
 async def fetch_url_content(
@@ -338,7 +569,7 @@ async def fetch_url_content(
     timeout: float = 15.0,
 ) -> FetchedDocument:
     """Fetch a public HTTP(S) URL cleanly with SSRF guard, BoringSSL TLS, and Markdown extraction."""
-    safe_url = await validate_public_url(url)
+    safe_url, resolve_entries = await validate_public_url_resolved(url)
     max_chars = max(500, min(int(max_chars), 100_000))
     start_char = max(0, int(start_char))
     timeout = max(2.0, min(float(timeout), 60.0))
@@ -375,7 +606,7 @@ async def fetch_url_content(
                     continue
 
     try:
-        resp = await _curl_get(safe_url, timeout=timeout)
+        resp = await _curl_get(safe_url, timeout=timeout, resolve_entries=resolve_entries)
     except Exception as exc:
         raise FetchError(f"HTTP fetch failed for {safe_url}: {exc}") from exc
 

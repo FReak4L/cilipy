@@ -33,13 +33,226 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/",
             "http://192.168.1.1/",
+            "http://100.64.0.1/",
             "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
             "file:///etc/passwd",
             "ftp://example.com/file",
         ]
         for bad_url in forbidden:
             with self.assertRaises(FetchError, msg=f"Should have blocked {bad_url}"):
                 asyncio.run(validate_public_url(bad_url))
+
+    def test_ssrf_blocks_redirect_to_loopback_h3(self) -> None:
+        from mcp_server.fetcher import _curl_get
+
+        class _FakeRedirectResp:
+            status_code = 302
+            headers = {"Location": "http://127.0.0.1:8787/internal"}
+            url = "https://example.com/start"
+
+            async def aclose(self) -> None:
+                return None
+
+        class _FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, url, **kwargs):
+                return _FakeRedirectResp()
+
+        with patch("mcp_server.fetcher.AsyncSession", return_value=_FakeSession()):
+            with self.assertRaises(FetchError):
+                asyncio.run(
+                    _curl_get(
+                        "https://example.com/start",
+                        timeout=5.0,
+                        resolve_entries=["example.com:443:93.184.216.34"],
+                    )
+                )
+
+    def test_curl_get_pins_validated_dns_on_initial_and_redirect_hops(self) -> None:
+        from mcp_server.fetcher import CurlOpt, _curl_get
+
+        seen_session_kwargs: list[dict[str, Any]] = []
+
+        class _Hop1Resp:
+            status_code = 302
+            headers = {"Location": "https://hop2.example/final"}
+            url = "https://hop1.example/start"
+
+            async def aclose(self) -> None:
+                return None
+
+        class _Hop2Resp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://hop2.example/final"
+
+            async def aiter_content(self):
+                yield b"PINNED_OK"
+
+        def _fake_session_ctor(**kwargs):
+            seen_session_kwargs.append(kwargs)
+            hop = len(seen_session_kwargs)
+
+            class _Sess:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return None
+
+                async def get(self, url, **gkwargs):
+                    return _Hop1Resp() if hop == 1 else _Hop2Resp()
+
+            return _Sess()
+
+        def _fake_getaddrinfo(host, port, *args, **kwargs):
+            ip = "93.184.216.34" if host == "hop1.example" else "93.184.216.35"
+            return [(2, 1, 6, "", (ip, port))]
+
+        with (
+            patch("mcp_server.fetcher.socket.getaddrinfo", side_effect=_fake_getaddrinfo),
+            patch("mcp_server.fetcher.AsyncSession", side_effect=_fake_session_ctor),
+        ):
+            out = asyncio.run(_curl_get("https://hop1.example/start", timeout=5.0))
+
+        self.assertEqual(out.content, b"PINNED_OK")
+        self.assertEqual(len(seen_session_kwargs), 2)
+        self.assertIsNotNone(seen_session_kwargs[0].get("cookies"))
+        self.assertIs(seen_session_kwargs[0]["cookies"], seen_session_kwargs[1]["cookies"])
+        if CurlOpt is not None:
+            self.assertEqual(
+                seen_session_kwargs[0]["curl_options"],
+                {CurlOpt.RESOLVE: ["hop1.example:443:93.184.216.34"]},
+            )
+            self.assertEqual(
+                seen_session_kwargs[1]["curl_options"],
+                {CurlOpt.RESOLVE: ["hop2.example:443:93.184.216.35"]},
+            )
+
+        # Exact byte-cap chunk must stop immediately without requesting another chunk
+        async def _check_exact_cap() -> None:
+            from mcp_server.fetcher import _read_bounded_body
+
+            class _ExactCapStallResp:
+                async def aiter_content(self):
+                    yield b"X" * 32
+                    raise AssertionError("Should not request another chunk after hitting exact max_bytes")
+
+            got = await _read_bounded_body(_ExactCapStallResp(), max_bytes=32)
+            self.assertEqual(got, b"X" * 32)
+
+        asyncio.run(_check_exact_cap())
+
+        # Unicode IDN hostnames must normalize to ASCII punycode for both URL and CURLOPT_RESOLVE
+        from mcp_server.fetcher import validate_public_url_resolved
+
+        idn_queries: list[str] = []
+
+        def _fake_idn_getaddrinfo(host, port, *args, **kwargs):
+            idn_queries.append(host)
+            return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+        with patch("mcp_server.fetcher.socket.getaddrinfo", side_effect=_fake_idn_getaddrinfo):
+            norm_url, res_entries = asyncio.run(
+                validate_public_url_resolved("https://bücher.example/test")
+            )
+        self.assertEqual(idn_queries, ["xn--bcher-kva.example"])
+        self.assertEqual(norm_url, "https://xn--bcher-kva.example/test")
+        self.assertEqual(res_entries, ["xn--bcher-kva.example:443:93.184.216.34"])
+
+    def test_bounded_body_aborts_producer_and_preserves_charset_and_h2_fallback(self) -> None:
+        from mcp_server.fetcher import _curl_get, _read_bounded_body, decode_bounded_html
+
+        # 1. Charset preservation (#6)
+        self.assertEqual(
+            decode_bounded_html(b"caf\xe9", "text/html; charset=windows-1252"),
+            "café",
+        )
+        self.assertEqual(
+            decode_bounded_html(b"hello", "text/html; charset=nonexistent-999"),
+            "hello",
+        )
+
+        # 2. Early abort sets quit_now & cancels astream_task (#7)
+        async def _check_abort() -> None:
+            quit_ev = asyncio.Event()
+            producer_cancelled = False
+
+            async def _forever() -> None:
+                nonlocal producer_cancelled
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    producer_cancelled = True
+                    raise
+
+            task = asyncio.create_task(_forever())
+            await asyncio.sleep(0)
+
+            class _OversizedResp:
+                def __init__(self) -> None:
+                    self.quit_now = quit_ev
+                    self.astream_task = task
+
+                async def aiter_content(self):
+                    yield b"A" * 50
+                    yield b"B" * 50
+
+            data = await _read_bounded_body(_OversizedResp(), max_bytes=32)
+            self.assertEqual(data, b"A" * 32)
+            self.assertTrue(quit_ev.is_set())
+            self.assertTrue(producer_cancelled)
+
+        asyncio.run(_check_abort())
+
+        # 3. Mid-body HTTP/2 error falls back cleanly to HTTP/1.1 (#8)
+        calls: list[Any] = []
+
+        class _H2BodyFailResp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://example.com/page"
+
+            async def aiter_content(self):
+                yield b"partial"
+                raise RuntimeError("http/2 stream error: rst_stream")
+
+        class _H1OkResp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://example.com/page"
+
+            async def aiter_content(self):
+                yield b"CLEAN_H1_BODY"
+
+        class _FallbackSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, url, **kwargs):
+                calls.append(kwargs.get("http_version"))
+                return _H2BodyFailResp() if len(calls) == 1 else _H1OkResp()
+
+        with patch("mcp_server.fetcher.AsyncSession", return_value=_FallbackSession()):
+            out = asyncio.run(
+                _curl_get(
+                    "https://example.com/page",
+                    timeout=5.0,
+                    resolve_entries=["example.com:443:93.184.216.34"],
+                )
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out.content, b"CLEAN_H1_BODY")
 
     def test_html_to_markdown_headings_and_links(self) -> None:
         sample_html = """

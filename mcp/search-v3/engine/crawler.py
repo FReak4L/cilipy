@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -211,23 +212,73 @@ class KatanaPipeline:
     ) -> None:
         if record.metadata.canonical_url or record.metadata.open_graph or record.forms:
             return
+        from mcp_server.fetcher import (  # noqa: PLC0415
+            CurlOpt,
+            MAX_DOWNLOAD_BYTES,
+            _abort_response,
+            _read_bounded_body,
+            decode_bounded_html,
+            validate_public_url_resolved,
+        )
+
         async with sem:
-            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            deadline = asyncio.get_running_loop().time() + 10.0
             try:
-                async with AsyncSession(
-                    impersonate="chrome",
-                    proxies=proxies,
-                    timeout=10.0,
-                    allow_redirects=True,
-                ) as session:
-                    resp = await session.get(record.endpoint)
+                rem_dns = max(0.2, deadline - asyncio.get_running_loop().time())
+                safe_url, resolve_entries = await asyncio.wait_for(
+                    validate_public_url_resolved(record.endpoint),
+                    timeout=rem_dns,
+                )
+                effective_proxy = proxy_url
+                if effective_proxy:
+                    p_scheme = urlparse(effective_proxy).scheme.lower()
+                    if p_scheme == "socks5h":
+                        # Force client-side resolution so CURLOPT_RESOLVE pins the IP sent to the SOCKS proxy.
+                        effective_proxy = "socks5://" + effective_proxy[len("socks5h://") :]
+                    elif p_scheme == "socks4a":
+                        effective_proxy = "socks4://" + effective_proxy[len("socks4a://") :]
+                    elif p_scheme not in ("socks5", "socks4") and resolve_entries:
+                        # HTTP/HTTPS proxies resolve hostnames remotely on CONNECT; fail closed on
+                        # hostname targets unless the operator explicitly attests an SSRF-safe proxy.
+                        if os.environ.get("SEARCH_V3_TRUSTED_SSRF_SAFE_PROXY") != "1":
+                            logger.warning(
+                                "[tier-4:katana] Skipping proxied schema enrichment for %s: "
+                                "hostname-resolving proxy cannot enforce pinned DNS.",
+                                safe_url,
+                            )
+                            return
+
+                proxies = (
+                    {"http": effective_proxy, "https": effective_proxy}
+                    if effective_proxy
+                    else None
+                )
+                session_kwargs: dict[str, Any] = {
+                    "impersonate": "chrome",
+                    "proxies": proxies,
+                    "timeout": 10.0,
+                    "allow_redirects": False,
+                }
+                if resolve_entries and CurlOpt is not None:
+                    session_kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve_entries}
+                async with AsyncSession(**session_kwargs) as session:
+                    rem = max(0.2, deadline - asyncio.get_running_loop().time())
+                    resp = await asyncio.wait_for(session.get(safe_url, stream=True), timeout=rem)
                     if resp.status_code != 200:
+                        await _abort_response(resp)
                         return
-                    content_type = str(resp.headers.get("content-type", "")).lower()
-                    if "html" not in content_type:
+                    raw_ct = str(resp.headers.get("content-type", ""))
+                    if "html" not in raw_ct.lower():
+                        await _abort_response(resp)
                         return
+                    raw_bytes = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES, deadline=deadline)
+                    html_text = decode_bounded_html(
+                        raw_bytes,
+                        raw_ct,
+                        getattr(resp, "encoding", None),
+                    )
                     forms, metadata = StructuralSchemaExtractor.extract_from_html(
-                        str(resp.url), resp.text
+                        str(resp.url or safe_url), html_text
                     )
                     if forms:
                         record.forms = forms

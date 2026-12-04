@@ -393,11 +393,34 @@ pub async fn list_sessions(state_dir: &Path, owner_tag: &str) -> String {
     }
 }
 
+fn check_session_owner(meta: &PtySessionMeta, owner_tag: Option<&str>) -> std::result::Result<(), String> {
+    if let Some(req_owner) = owner_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if meta.owner_tag != req_owner {
+            return Err(format!(
+                "Permission denied: session '{}' belongs to another owner.",
+                meta.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Capture recent terminal output and status for a session.
 pub async fn poll_session(state_dir: &Path, id: &str, lines: usize) -> std::result::Result<String, String> {
+    poll_session_for_owner(state_dir, id, lines, None).await
+}
+
+/// Capture recent terminal output and status for a session with optional owner enforcement.
+pub async fn poll_session_for_owner(
+    state_dir: &Path,
+    id: &str,
+    lines: usize,
+    owner_tag: Option<&str>,
+) -> std::result::Result<String, String> {
     let clean_id = sanitize_session_id(id);
     let meta = load_meta(state_dir, &clean_id)
         .ok_or_else(|| format!("Error: session '{clean_id}' not found."))?;
+    check_session_owner(&meta, owner_tag)?;
     let tname = tmux_name(&clean_id);
     let cap_lines = lines.clamp(10, MAX_CAPTURE_LINES);
     let start_arg = format!("-{cap_lines}");
@@ -438,9 +461,21 @@ pub async fn wait_session(
     timeout_secs: u64,
     lines: usize,
 ) -> std::result::Result<String, String> {
+    wait_session_for_owner(state_dir, id, timeout_secs, lines, None).await
+}
+
+/// Wait for a session to exit with optional owner enforcement.
+pub async fn wait_session_for_owner(
+    state_dir: &Path,
+    id: &str,
+    timeout_secs: u64,
+    lines: usize,
+    owner_tag: Option<&str>,
+) -> std::result::Result<String, String> {
     let clean_id = sanitize_session_id(id);
     let meta = load_meta(state_dir, &clean_id)
         .ok_or_else(|| format!("Error: session '{clean_id}' not found."))?;
+    check_session_owner(&meta, owner_tag)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 180));
     loop {
         if read_exit_code(&meta.exit_file).is_some() {
@@ -454,7 +489,7 @@ pub async fn wait_session(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    poll_session(state_dir, &clean_id, lines).await
+    poll_session_for_owner(state_dir, &clean_id, lines, owner_tag).await
 }
 
 /// Send input text (and optional Enter or Ctrl-C) to a running PTY session.
@@ -465,9 +500,22 @@ pub async fn write_session(
     send_enter: bool,
     ctrl_c: bool,
 ) -> std::result::Result<String, String> {
+    write_session_for_owner(state_dir, id, input, send_enter, ctrl_c, None).await
+}
+
+/// Send input text to a running PTY session with optional owner enforcement.
+pub async fn write_session_for_owner(
+    state_dir: &Path,
+    id: &str,
+    input: &str,
+    send_enter: bool,
+    ctrl_c: bool,
+    owner_tag: Option<&str>,
+) -> std::result::Result<String, String> {
     let clean_id = sanitize_session_id(id);
-    let _meta = load_meta(state_dir, &clean_id)
+    let meta = load_meta(state_dir, &clean_id)
         .ok_or_else(|| format!("Error: session '{clean_id}' not found."))?;
+    check_session_owner(&meta, owner_tag)?;
     let tname = tmux_name(&clean_id);
 
     if ctrl_c {
@@ -487,16 +535,31 @@ pub async fn write_session(
     }
 
     tokio::time::sleep(Duration::from_millis(250)).await;
-    poll_session(state_dir, &clean_id, 60).await
+    poll_session_for_owner(state_dir, &clean_id, 60, owner_tag).await
 }
 
 /// Kill a tmux session and remove its metadata & exit sentinel.
 pub async fn kill_session(state_dir: &Path, id: &str) -> std::result::Result<String, String> {
+    kill_session_for_owner(state_dir, id, None).await
+}
+
+/// Kill a tmux session with optional owner enforcement.
+pub async fn kill_session_for_owner(
+    state_dir: &Path,
+    id: &str,
+    owner_tag: Option<&str>,
+) -> std::result::Result<String, String> {
     let clean_id = sanitize_session_id(id);
+    let meta = load_meta(state_dir, &clean_id);
+    if let Some(ref m) = meta {
+        check_session_owner(m, owner_tag)?;
+    } else if owner_tag.is_some() {
+        return Err(format!("Error: session '{clean_id}' not found."));
+    }
     let tname = tmux_name(&clean_id);
     let _ = run_tmux(state_dir, &["kill-session", "-t", &tname]).await;
-    if let Some(meta) = load_meta(state_dir, &clean_id) {
-        let _ = std::fs::remove_file(&meta.exit_file);
+    if let Some(m) = meta {
+        let _ = std::fs::remove_file(&m.exit_file);
     }
     let _ = std::fs::remove_file(meta_path(state_dir, &clean_id));
     Ok(format!("Killed and cleaned up session '{clean_id}'."))
@@ -565,5 +628,37 @@ mod tests {
         let killed = kill_session(&state, "repl1").await.unwrap();
         assert!(killed.contains("repl1"));
         let _ = kill_session(&state, "build1").await;
+    }
+
+    #[tokio::test]
+    async fn pty_owner_isolation_blocks_cross_user_access_h1() {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("state");
+        let meta = PtySessionMeta {
+            id: "victim1".into(),
+            owner_tag: "user-alice".into(),
+            command_preview: "sleep 10".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            sandboxed: true,
+            started_at: now_unix_secs(),
+            exit_file: dir.path().join("victim1.exit"),
+        };
+        let p = meta_path(&state, "victim1");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, serde_json::to_string(&meta).unwrap()).unwrap();
+
+        let err_poll = poll_session_for_owner(&state, "victim1", 20, Some("user-bob"))
+            .await
+            .unwrap_err();
+        assert!(err_poll.contains("Permission denied"), "got: {err_poll}");
+        let err_write = write_session_for_owner(&state, "victim1", "id", true, false, Some("user-bob"))
+            .await
+            .unwrap_err();
+        assert!(err_write.contains("Permission denied"), "got: {err_write}");
+        let err_kill = kill_session_for_owner(&state, "victim1", Some("user-bob"))
+            .await
+            .unwrap_err();
+        assert!(err_kill.contains("Permission denied"), "got: {err_kill}");
+        assert!(p.exists(), "metadata must remain untouched after denied kill");
     }
 }

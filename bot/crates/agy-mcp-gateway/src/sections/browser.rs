@@ -257,7 +257,43 @@ fn sanitize_ident(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Strict SSRF protection for remote browser requests.
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(169, 254, 169, 254),
+        IpAddr::V6(v6) => {
+            v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        }
+    }
+}
+
+/// Strict SSRF protection for remote browser requests (syntax & literal checks).
 pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Result<String, String> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -275,8 +311,19 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
     let host_l = host.trim_matches(['[', ']']).to_ascii_lowercase();
 
     // Cloud metadata endpoints are ALWAYS blocked even for Owner
-    if host_l == "169.254.169.254" || host_l == "metadata.google.internal" {
+    if host_l == "169.254.169.254"
+        || host_l == "fd00:ec2::254"
+        || host_l == "metadata.google.internal"
+    {
         return Err("Access to cloud metadata endpoint is forbidden".to_string());
+    }
+    if let Ok(ip) = host_l.parse::<IpAddr>() {
+        if is_cloud_metadata_ip(ip) {
+            return Err("Access to cloud metadata endpoint is forbidden".to_string());
+        }
+        if !is_owner && is_non_public_ip(ip) {
+            return Err(format!("SSRF guard: non-public IP '{ip}' blocked"));
+        }
     }
     if !is_owner {
         if host_l == "localhost"
@@ -285,22 +332,110 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
         {
             return Err(format!("SSRF guard: private/local host '{host_l}' blocked"));
         }
-        if let Ok(ip) = host_l.parse::<IpAddr>() {
-            let blocked = match ip {
-                IpAddr::V4(v4) => {
-                    v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
+    }
+    Ok(parsed.to_string())
+}
+
+const METADATA_BLOCK_CIDRS: &str = "169.254.169.254/32,fd00:ec2::254/128";
+const NON_OWNER_BLOCK_CIDRS: &str =
+    "100.64.0.0/10,169.254.0.0/16,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10,::1/128";
+
+/// Async SSRF check that resolves DNS, rejects non-public IPs, and returns a validated
+/// `(url, host, pinned_ip)` tuple so downstream browser connections pin the checked address.
+async fn validate_browser_url_resolved(
+    raw_url: &str,
+    is_owner: bool,
+) -> std::result::Result<(String, String, Option<IpAddr>), String> {
+    let safe = validate_browser_url(raw_url, is_owner)?;
+    let parsed = Url::parse(&safe).map_err(|e| format!("Invalid URL: {e}"))?;
+    let host_l = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if let Ok(ip) = host_l.parse::<IpAddr>() {
+        return Ok((safe, host_l, Some(ip)));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host_l.as_str(), port))
+        .await
+        .map_err(|e| format!("SSRF guard: DNS resolution failed for '{host_l}': {e}"))?;
+    let mut first_ip: Option<IpAddr> = None;
+    for sa in addrs {
+        let ip = sa.ip();
+        if is_cloud_metadata_ip(ip) {
+            return Err("Access to cloud metadata endpoint is forbidden".to_string());
+        }
+        if !is_owner && is_non_public_ip(ip) {
+            return Err(format!(
+                "SSRF guard: host '{host_l}' resolved to non-public IP '{ip}'"
+            ));
+        }
+        if first_ip.is_none() {
+            first_ip = Some(ip);
+        }
+    }
+    if first_ip.is_none() {
+        return Err(format!("SSRF guard: DNS returned no addresses for '{host_l}'"));
+    }
+    Ok((safe, host_l, first_ip))
+}
+
+fn moli_ssrf_args_and_envs(is_owner: bool) -> (Vec<String>, Vec<(&'static str, String)>) {
+    if is_owner {
+        (
+            vec!["--block-cidrs".to_string(), METADATA_BLOCK_CIDRS.to_string()],
+            Vec::new(),
+        )
+    } else {
+        (
+            vec!["--block-cidrs".to_string(), NON_OWNER_BLOCK_CIDRS.to_string()],
+            vec![("MOLI_BLOCK_PRIVATE_NETWORKS", "1".to_string())],
+        )
+    }
+}
+
+fn host_pin_chrome_args(host: &str, ip: IpAddr) -> String {
+    let ip_fmt = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!(
+        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP {host} {ip_fmt}"
+    )
+}
+
+fn canonicalize_or_nearest_parent(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // Resolve existing symlink targets BEFORE applying `..` so
+                // `link/../shot.png` (where `link -> a/b`) resolves to `a/shot.png`.
+                if cur.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
                 }
-                IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-            };
-            if blocked {
-                return Err(format!("SSRF guard: non-public IP '{ip}' blocked"));
+                cur.pop();
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if cur.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
+                }
             }
         }
     }
-    Ok(parsed.to_string())
+    cur
 }
 
 fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::result::Result<PathBuf, String> {
@@ -317,19 +452,181 @@ fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::r
         workspace.join(trimmed)
     };
     let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    // Ensure parent exists for new screenshot outputs, and check confinement for non-owners
-    if let Some(parent) = candidate.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        if let Ok(p_canon) = std::fs::canonicalize(parent) {
-            if !is_owner && !p_canon.starts_with(&ws_canon) {
+    // Reject symlink final components (including dangling symlinks) for non-owner callers
+    // using symlink_metadata (does not follow the link).
+    if !is_owner {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
                 return Err(format!(
-                    "Path '{}' is outside workspace confinement",
+                    "Symlink path '{}' is forbidden without root access",
                     candidate.display()
                 ));
             }
         }
     }
-    Ok(candidate)
+    let resolved = canonicalize_or_nearest_parent(&candidate);
+    if is_forbidden_path(&resolved.to_string_lossy()) {
+        return Err("Access to protected credential path is forbidden".to_string());
+    }
+    if !is_owner {
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlink path '{}' is forbidden without root access",
+                    resolved.display()
+                ));
+            }
+        }
+        if !resolved.starts_with(&ws_canon) {
+            return Err(format!(
+                "Path '{}' is outside workspace confinement",
+                candidate.display()
+            ));
+        }
+        // Non-owner directory creation is performed via fd-anchored O_NOFOLLOW traversal
+        // at write time (`write_confined_file_no_follow`) to prevent TOCTOU symlink swaps.
+        return Ok(resolved);
+    }
+    if let Some(parent) = resolved.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn create_confined_parent_dir_no_follow(
+    ws_canon: &Path,
+    rel_parent: &Path,
+) -> std::result::Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_ws = CString::new(ws_canon.as_os_str().as_bytes())
+        .map_err(|_| "Invalid NUL byte in workspace path".to_string())?;
+    let raw_root = unsafe {
+        libc::open(
+            c_ws.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        return Err(format!(
+            "Failed to open workspace directory '{}': {}",
+            ws_canon.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    for comp in rel_parent.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let c_seg = CString::new(seg.as_bytes())
+                    .map_err(|_| "Invalid NUL byte in directory segment".to_string())?;
+                let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if mk_rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(format!(
+                            "Failed to create confined directory segment '{}': {err}",
+                            seg.to_string_lossy()
+                        ));
+                    }
+                }
+                let next_raw = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    return Err(format!(
+                        "Refused confined directory traversal at '{}' (symlink/race blocked): {}",
+                        seg.to_string_lossy(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            }
+            _ => {
+                return Err("Invalid path component in confined workspace directory".to_string());
+            }
+        }
+    }
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn write_confined_file_no_follow(
+    workspace: &Path,
+    resolved: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let ws_canon = std::fs::canonicalize(workspace)
+        .map_err(|e| format!("Failed to canonicalize workspace: {e}"))?;
+    let rel = resolved.strip_prefix(&ws_canon).map_err(|_| {
+        format!(
+            "Path '{}' is outside workspace confinement",
+            resolved.display()
+        )
+    })?;
+    let file_name = rel
+        .file_name()
+        .ok_or_else(|| "Output path missing file name".to_string())?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_fd = create_confined_parent_dir_no_follow(&ws_canon, rel_parent)?;
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| "Invalid NUL byte in output filename".to_string())?;
+    let raw_file = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if raw_file < 0 {
+        return Err(format!(
+            "Refused confined file write (symlink/non-regular blocked): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_file) });
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect destination file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Refused confined file write: destination is not a regular file".to_string());
+    }
+    file.set_len(0)
+        .map_err(|e| format!("Failed to truncate destination file: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Failed to save screenshot: {e}"))
+}
+
+#[cfg(not(unix))]
+fn write_confined_file_no_follow(
+    _workspace: &Path,
+    resolved: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    }
+    std::fs::write(resolved, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))
 }
 
 async fn run_cmd_bounded(
@@ -339,6 +636,7 @@ async fn run_cmd_bounded(
     timeout_secs: u64,
 ) -> std::result::Result<Vec<u8>, String> {
     let mut cmd = Command::new(bin);
+    agy_ext::exec_backend::scrub_command_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -419,7 +717,8 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let (safe_url, _host, _pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let fmt = match args
                 .get("format")
                 .and_then(Value::as_str)
@@ -438,15 +737,17 @@ pub async fn call_browser_tool(
                 other if other.starts_with("ms:") => other.to_string(),
                 _ => "done".to_string(),
             };
-            let cmd_args = vec![
+            let (ssrf_flags, moli_envs) = moli_ssrf_args_and_envs(principal.is_owner);
+            let mut cmd_args = vec![
                 "fetch".to_string(),
                 "--dump".to_string(),
                 fmt.to_string(),
                 "--wait".to_string(),
                 wait_clean,
-                safe_url.clone(),
             ];
-            let stdout = run_cmd_bounded(&moli_bin(), &cmd_args, &[], 35).await?;
+            cmd_args.extend(ssrf_flags);
+            cmd_args.push(safe_url.clone());
+            let stdout = run_cmd_bounded(&moli_bin(), &cmd_args, &moli_envs, 35).await?;
             let text = String::from_utf8_lossy(&stdout).into_owned();
             Ok(json!({
                 "engine": "moli",
@@ -460,22 +761,29 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let (safe_url, _host, _pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let out_raw = args
                 .get("output_path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "output_path is required".to_string())?;
             let out_path = resolve_workspace_file(workspace, out_raw, principal.is_owner)?;
-            let cmd_args = vec![
+            let (ssrf_flags, moli_envs) = moli_ssrf_args_and_envs(principal.is_owner);
+            let mut cmd_args = vec![
                 "fetch".to_string(),
                 "--layout".to_string(),
                 "--dump".to_string(),
                 "screenshot".to_string(),
-                safe_url.clone(),
             ];
-            let png_bytes = run_cmd_bounded(&moli_bin(), &cmd_args, &[], 40).await?;
-            std::fs::write(&out_path, &png_bytes)
-                .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+            cmd_args.extend(ssrf_flags);
+            cmd_args.push(safe_url.clone());
+            let png_bytes = run_cmd_bounded(&moli_bin(), &cmd_args, &moli_envs, 40).await?;
+            if principal.is_owner {
+                std::fs::write(&out_path, &png_bytes)
+                    .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+            } else {
+                write_confined_file_no_follow(workspace, &out_path, &png_bytes)?;
+            }
             Ok(json!({
                 "engine": "moli",
                 "url": safe_url,
@@ -488,8 +796,15 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let (safe_url, host, pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let mut cmd_args = vec!["--session".to_string(), session];
+            if host.parse::<IpAddr>().is_err() {
+                if let Some(ip) = pinned_ip {
+                    cmd_args.push("--args".to_string());
+                    cmd_args.push(host_pin_chrome_args(&host, ip));
+                }
+            }
             if let Some(prof) = args.get("profile").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let p_name = sanitize_ident(prof, "default");
                 let p_dir = state_dir.join("browser_profiles").join(p_name);
@@ -624,12 +939,44 @@ pub async fn call_browser_tool(
             if full_page {
                 cmd_args.push("--full".to_string());
             }
-            cmd_args.push(out_path.to_string_lossy().into_owned());
-            let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
-            Ok(json!({
-                "saved_path": out_path.display().to_string(),
-                "output": String::from_utf8_lossy(&out).trim()
-            }))
+            if principal.is_owner {
+                cmd_args.push(out_path.to_string_lossy().into_owned());
+                let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
+                Ok(json!({
+                    "saved_path": out_path.display().to_string(),
+                    "output": String::from_utf8_lossy(&out).trim()
+                }))
+            } else {
+                // Capture to a private per-request staging directory guarded by an RAII Drop
+                // cleaner (survives cancellation), then commit via fd-anchored O_NOFOLLOW.
+                struct StageDirGuard(PathBuf);
+                impl Drop for StageDirGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let stage_dir = state_dir
+                    .join("browser_tmp")
+                    .join(format!("shot-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&stage_dir)
+                    .map_err(|e| format!("Failed to prepare browser_tmp dir: {e}"))?;
+                let _stage_guard = StageDirGuard(stage_dir.clone());
+                let tmp_file = stage_dir.join("shot.png");
+                let tmp_file_str = tmp_file.display().to_string();
+                cmd_args.push(tmp_file_str.clone());
+                let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
+                let bytes = std::fs::read(&tmp_file)
+                    .map_err(|e| format!("Failed to read temporary screenshot: {e}"))?;
+                write_confined_file_no_follow(workspace, &out_path, &bytes)?;
+                let out_str = out_path.display().to_string();
+                let cleaned_out = String::from_utf8_lossy(&out)
+                    .trim()
+                    .replace(&tmp_file_str, &out_str);
+                Ok(json!({
+                    "saved_path": out_str,
+                    "output": cleaned_out
+                }))
+            }
         }
         "browser_eval" => {
             let expr = args
@@ -723,5 +1070,52 @@ mod tests {
         assert!(validate_browser_url("http://127.0.0.1:8787/healthz", false).is_err());
         assert!(validate_browser_url("http://192.168.1.1/admin", false).is_err());
         assert!(validate_browser_url("file:///etc/passwd", true).is_err());
+        // H6 regression: IPv4-mapped IPv6, IPv6 metadata, ULA, CGNAT, and symlink escape MUST be blocked
+        assert!(validate_browser_url("http://[::ffff:127.0.0.1]/admin", false).is_err());
+        assert!(validate_browser_url("http://[::ffff:169.254.169.254]/latest", true).is_err());
+        assert!(validate_browser_url("http://[fd00:ec2::254]/latest/meta-data/", true).is_err());
+        assert!(is_cloud_metadata_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_cloud_metadata_ip("10.0.0.5".parse().unwrap()));
+        assert!(validate_browser_url("http://[fd00::1]/internal", false).is_err());
+        assert!(validate_browser_url("http://100.64.0.1/cgnat", false).is_err());
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let outside_new = out_dir.path().join("should_not_create").join("shot.png");
+        assert!(resolve_workspace_file(ws.path(), &outside_new.to_string_lossy(), false).is_err());
+        assert!(!out_dir.path().join("should_not_create").exists());
+        // Preserve POSIX symlink semantics before applying `..`
+        #[cfg(unix)]
+        {
+            let nested = ws.path().join("a").join("b");
+            std::fs::create_dir_all(&nested).unwrap();
+            let link_path = ws.path().join("link");
+            std::os::unix::fs::symlink(&nested, &link_path).unwrap();
+            let resolved = resolve_workspace_file(ws.path(), "link/../shot.png", false).unwrap();
+            let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
+            assert_eq!(resolved, ws_canon.join("a").join("shot.png"));
+
+            // Dangling final symlink must be rejected for non-owners
+            let dangling = ws.path().join("dangling.png");
+            let outside_target = out_dir.path().join("pwn_target.png");
+            std::os::unix::fs::symlink(&outside_target, &dangling).unwrap();
+            assert!(resolve_workspace_file(ws.path(), "dangling.png", false).is_err());
+
+            // Confined no-follow write succeeds inside workspace (including overwrite) and refuses symlinks & FIFOs
+            let safe_nested = resolve_workspace_file(ws.path(), "sub/ok.png", false).unwrap();
+            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNGDATA_LONG").unwrap();
+            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNGDATA_LONG");
+            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNG2").unwrap();
+            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNG2");
+            assert!(write_confined_file_no_follow(ws.path(), &ws_canon.join("dangling.png"), b"BAD").is_err());
+            assert!(!outside_target.exists());
+
+            // Non-regular FIFO destination must fail immediately without blocking
+            let fifo_path = ws_canon.join("pipe.png");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(write_confined_file_no_follow(ws.path(), &fifo_path, b"NO_BLOCK").is_err());
+        }
     }
 }
