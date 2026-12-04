@@ -92,15 +92,26 @@ def build_locked_payload(pid: int, before: dict, delta: dict) -> dict:
 ```
 
 ```python
-# Layer 3: Post-Save Diff-Lock + Instant Auto-Rollback
+# Layer 3: Post-Save Diff-Lock + Concurrent-Safe Auto-Rollback
 SERVER_MANAGED_KEYS = {"updatedAt", "modifiedAt", "version", "etag"}
+COMMERCIAL_KEYS = {"priceRials", "markupPercent", "markupRials", "salePriceRials", "offers"}
 after = load_live_product(pid)
 changed_all, _, offers_changed = diff_admin_products(before, after)
 unexpected = [k for k in changed_all if k not in delta and k not in SERVER_MANAGED_KEYS]
 mismatched = [k for k, v in delta.items() if not field_matches(after.get(k), v, k)]
-if unexpected or mismatched or offers_changed or find_unresolved_refs(after):
-    save_live_product(pid, to_payload(before))  # IMMEDIATE AUTO-ROLLBACK
-    raise RuntimeError(f"SKU #{pid} rolled back: unexpected={unexpected}")
+# Content patches lock `offers_changed == False`; dedicated supplier-ops gates allow ONLY the requested offer promotion.
+offer_violation = offers_changed and (not ALLOW_SUPPLIER_OFFER_OP)
+if unexpected or mismatched or offer_violation or find_unresolved_refs(after):
+    # Concurrent-update guard: NEVER overwrite a commercial field modified by another admin after `before` was read!
+    concurrent_commercial = [k for k in COMMERCIAL_KEYS if k in changed_all and k not in delta]
+    if concurrent_commercial or (offers_changed and ALLOW_SUPPLIER_OFFER_OP):
+        raise RuntimeError(f"SKU #{pid} ABORTED without rollback (concurrent commercial edit detected: {concurrent_commercial})")
+    # Safe conditional rollback: restore ONLY the delta keys we touched onto the fresh `after` object
+    rb_payload = to_payload(after)
+    for k in delta:
+        rb_payload[k] = before.get(k)
+    save_live_product(pid, rb_payload)
+    raise RuntimeError(f"SKU #{pid} delta rolled back cleanly: unexpected={unexpected}")
 ```
 
 ---

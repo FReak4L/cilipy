@@ -39,7 +39,7 @@
         --gray-150: #ededed;
         --gray-200: #e5e5e5;
         --gray-300: #d4d4d4;
-        --gray-400: #a3a3a3;
+        --gray-400: #666666;
         --gray-500: #737373;
         --gray-600: #525252;
         --gray-700: #404040;
@@ -399,13 +399,30 @@
         groups.append(section);
       });
 
+      function safeHref(raw) {
+        try {
+          const u = new URL(String(raw || ""), window.location.href);
+          return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
+        } catch {
+          return "#";
+        }
+      }
+
+      function safeImgSrc(raw) {
+        const s = String(raw || "").trim();
+        if (/^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+        if (/^(?:https?:\/\/|\.{0,2}\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./:?&=%#+-]+$/.test(s)) return s;
+        if (/^[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|gif)$/i.test(s)) return s;
+        return "";
+      }
+
       function buildCard(screen) {
         const card = cardTemplate.content.cloneNode(true);
         const img = card.querySelector("img");
-        img.src = screen.image;
+        img.setAttribute("src", safeImgSrc(screen.image));
         img.alt = `${screen.app} screen`;
         const app = card.querySelector(".app");
-        app.href = screen.url;
+        app.setAttribute("href", safeHref(screen.url));
         app.textContent = screen.app;
         card.querySelector(".take").textContent = screen.take;
         const also = card.querySelector(".also");
@@ -425,9 +442,9 @@
         for (const collection of collections) {
           const chip = document.createElement("a");
           chip.className = "chip";
-          chip.href = collection.url;
+          chip.setAttribute("href", safeHref(collection.url));
           chip.target = "_blank";
-          chip.rel = "noopener";
+          chip.rel = "noopener noreferrer";
           chip.title = collection.name;
           const name = document.createElement("span");
           name.className = "chip-name";

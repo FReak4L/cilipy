@@ -81,7 +81,7 @@ Every app named is a markdown link to that screen's `mobbin_url`, with the app n
 
 File links follow `See changes:` and are markdown links labelled by format, `HTML` for the board file first and `PNG` second, with the file's absolute path as the target, never a bare path. A file not produced drops its link, and the line goes when none was.
 
-Hand over every file the run produces with whatever the host has, in this order: a file-sending tool such as `SendUserFile`, an image or attachment in the reply, an artifact where the host renders one, and failing all three, the file's path on the first line of the reply. In targeted mode, only the before and after board and its two panes are written to disk; [variations.md](variations.md) lists explore's files.
+Hand over every file the run produces with whatever the host has, in this order: a file-sending tool such as `SendUserFile`, an image or attachment in the reply, an artifact where the host renders one, and failing all three, the file's path on the first line of the reply. In targeted mode, generated deliverables on disk are limited to the before-and-after board and its two panes (edits to the target codebase's own source files remain permitted as required); [variations.md](variations.md) lists explore's files.
 
 Asked afterwards for the links or the sources, list one line per screen the report cited, in the same link form. Dropped and unused screens get no line, and nothing appears that the report did not cite.
 

@@ -71,9 +71,9 @@ ALLOWED KEYS ONLY: description, tagline, metaTitle, metaDescription, highlights,
 HARD BANS: تأمین‌کننده, فروشنده, <third-party-redeem-domain> (except deliveryInstruction), می‌گیرین/نکنین, وارد شود, پیام داده شود, توصیه می‌شود, خیلی روراست بگیم, فوق‌العاده, با خیال راحت, تقدیم می‌شه, —, **, ##.
 STEPS (DO IN ORDER):
 1. Check `validityDays`, `guaranteeDays`, and delivery type in INPUT. Quote them verbatim.
-2. List ONLY verified P0/P1 defects found. If 0 defects, output: {"status":"CLEAN","patch":{}} and STOP.
-3. Output ONLY a JSON delta containing the minimal changed keys. Preserve all clean sentences verbatim.
-4. Run `python3 scripts/validate_catalog.py <input.json>` before reporting PASS.
+2. Run `python3 scripts/validate_catalog.py <input.json>` FIRST to detect every deterministic defect.
+3. Combine validator output with manual fact checks. If 0 defects remain, output: {"status":"CLEAN","patch":{}} and STOP.
+4. Otherwise output ONLY a JSON delta containing the minimal changed keys (preserving all clean sentences verbatim), then re-run `python3 scripts/validate_catalog.py <patched.json>` until PASS.
 ```
 
 ### B. Tier-M Prompt Template (Standard Models: `sonnet`, `flash`, `gpt-5-mini`)

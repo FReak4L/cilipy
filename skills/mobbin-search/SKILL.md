@@ -89,4 +89,4 @@ If it's still missing, carry on with the category search. Describe nothing about
 
 **Images don't open.** Previews come as `webp`, which not every host can open. Call again with `image_format` set to `jpg`. If they still don't open, cite nothing from that call, since a screen you couldn't see is not a reference.
 
-**The tool refuses the call.** Don't retry it or change the query, since every call will be refused. Stop searching and say so. An error about the input, such as an invalid argument, is different: fix the input and call again.
+**The tool refuses the call.** For connection or auth refusals, don't retry or change the query—stop searching and say so until fixed. For temporary rate limits (such as a `deep` mode cap), standard searches still work and calls may resume after the stated reset window. An error about the input, such as an invalid argument, is different: fix the input and call again.

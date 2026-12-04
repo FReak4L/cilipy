@@ -40,7 +40,7 @@
         --gray-150: #ededed;
         --gray-200: #e5e5e5;
         --gray-300: #d4d4d4;
-        --gray-400: #a3a3a3;
+        --gray-400: #666666;
         --gray-500: #737373;
         --gray-600: #525252;
         --gray-700: #404040;
@@ -402,6 +402,23 @@
         );
       });
 
+      function safeHref(raw) {
+        try {
+          const u = new URL(String(raw || ""), window.location.href);
+          return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
+        } catch {
+          return "#";
+        }
+      }
+
+      function safeImgSrc(raw) {
+        const s = String(raw || "").trim();
+        if (/^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+        if (/^(?:https?:\/\/|\.{0,2}\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./:?&=%#+-]+$/.test(s)) return s;
+        if (/^[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|gif)$/i.test(s)) return s;
+        return "";
+      }
+
       function buildPane(pane, label, letter) {
         const node = document.getElementById("pane-template").content.cloneNode(true);
         const eyebrow = node.querySelector(".eyebrow");
@@ -414,7 +431,7 @@
         // The letter disc names a variation on its own; only BEFORE keeps a word.
         if (!letter) eyebrow.append(label);
         const img = node.querySelector("img");
-        img.src = pane.image;
+        img.setAttribute("src", safeImgSrc(pane.image));
         img.alt = label;
         if (!letter) {
           node.querySelector(".caption").replaceChildren();
@@ -445,7 +462,7 @@
           }
           const card = first.cloneNode(true);
           const img = card.querySelector("img");
-          img.src = shot.image;
+          img.setAttribute("src", safeImgSrc(shot.image));
           img.alt = `Before, ${shot.label ?? `screenshot ${i + 1}`}`;
           wrap.append(card);
           stack.append(wrap);
@@ -464,9 +481,9 @@
         for (const collection of collections) {
           const chip = document.createElement("a");
           chip.className = "chip";
-          chip.href = collection.url;
+          chip.setAttribute("href", safeHref(collection.url));
           chip.target = "_blank";
-          chip.rel = "noopener";
+          chip.rel = "noopener noreferrer";
           chip.title = collection.name;
           const name = document.createElement("span");
           name.className = "chip-name";
@@ -487,9 +504,9 @@
         refs.forEach((ref, i) => {
           if (i > 0) el.append(" \u00b7 ");
           const a = document.createElement("a");
-          a.href = ref.url;
+          a.setAttribute("href", safeHref(ref.url));
           a.target = "_blank";
-          a.rel = "noopener";
+          a.rel = "noopener noreferrer";
           a.textContent = ref.app;
           el.append(a);
         });

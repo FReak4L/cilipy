@@ -163,18 +163,18 @@ Then write the **move table**, one row per move: problem, side, roll call, what 
 
 Build the move table in the form Outputs names for the source, changing only the target: never the theme, its tokens or a shared component unless asked. The Preserve list holds whatever the request says, and while building that means:
 
-- **Build only from the product's design system.** Use its existing components, colour tokens, spacing and type scale, and let its theme handle dark mode. Never add a one-off control, a raw colour value, or a new library, typeface or icon set.
+- **Build only from the product's design system.** Use its existing components, colour tokens, spacing and type scale, and let its theme handle dark mode. Never add a one-off control, a raw colour value, or a new library, typeface or icon set unless explicitly approved and recorded in the Scope line.
 - **Take the reference's structure, not its look.** Never copy its light or dark background, accent colour, typeface, logo or illustration style.
 
 The cited screens decide what each move does; [references/taste.md](references/taste.md) decides how it sits in this product.
 
-Keep interactions real: a control drives real state, not decoration. Wire nothing no move asked for (pagination, sorting, new data or derived values). A state is rendered only when a move makes it newly reachable and a cited screen shows it.
+Keep interactions real: a control drives real state, not decoration. Wire nothing no move asked for (pagination, sorting, new data or derived values). Preserve existing working states from the baseline; render a newly added state only when a move makes it reachable and a cited screen shows it.
 
 ## 6. Check the render against the job
 
 Before capturing, walk the render as the person the job names, through the six checks of the job walk plus three for the render alone:
 
-- only the states a move made reachable are rendered;
+- existing baseline states remain preserved and any newly added state is reachable from a move;
 - nothing outside the target moved;
 - no dealbreaker in [references/taste.md](references/taste.md) is broken.
 

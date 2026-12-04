@@ -46,7 +46,7 @@ RISKY_CLAIM_RE = re.compile(
 ARABIC_OR_ZWNJ_RE = re.compile(
     r"([يكة]|\u200c\s|\s\u200c|(?:^|\s)(?:می|نمی)\s+(?:شود|شوند|شه|شن|کند|کنند|کنید|کنه|توانید|تونید|گیرد|گیرید|دهد|دهید))"
 )
-MARKDOWN_RE = re.compile(r"(^|\n)#{1,6}\s|\*\*[^*\n]+\*\*|```")
+MARKDOWN_RE = re.compile(r"(^|\n)#{1,6}\s|\*\*[^*\n]+\*\*|```|`[^`\n]+`|\[[^\]\n]+\]\(https?://[^)\s]+\)")
 BIDI_RE = re.compile(
     r"[A-Za-z][A-Za-z0-9.+_-]*(?:\s+[A-Za-z0-9.+_-]+)*(?:\s*[،,]\s*[A-Za-z][A-Za-z0-9.+_-]*(?:\s+[A-Za-z0-9.+_-]+)*){2,}"
 )
@@ -97,15 +97,15 @@ def validate_products(prods: list[dict[str, Any]], third_party_domain: str = "")
             errs.append("P0:RAW_MARKDOWN")
         if BIDI_RE.search(desc + "\n" + tl):
             errs.append("P0:BIDI_CHAIN")
-        if SLANG_IN_RE.search(pub):
-            errs.append(f"P1:SLANG_IN({sorted(set(SLANG_IN_RE.findall(pub)))})")
-        if BUREAUCRATIC_PASSIVE_RE.search(pub):
-            errs.append(f"P1:BUREAUCRATIC_PASSIVE({sorted(set(BUREAUCRATIC_PASSIVE_RE.findall(pub)))})")
-        if AI_CLICHE_FLUFF_RE.search(pub):
-            errs.append(f"P1:AI_CLICHE_FLUFF({sorted(set(AI_CLICHE_FLUFF_RE.findall(pub)))[:4]})")
+        if SLANG_IN_RE.search(pub) or SLANG_IN_RE.search(di):
+            errs.append(f"P1:SLANG_IN({sorted(set(SLANG_IN_RE.findall(pub + chr(10) + di)))})")
+        if BUREAUCRATIC_PASSIVE_RE.search(pub) or BUREAUCRATIC_PASSIVE_RE.search(di):
+            errs.append(f"P1:BUREAUCRATIC_PASSIVE({sorted(set(BUREAUCRATIC_PASSIVE_RE.findall(pub + chr(10) + di)))})")
+        if AI_CLICHE_FLUFF_RE.search(pub) or AI_CLICHE_FLUFF_RE.search(di):
+            errs.append(f"P1:AI_CLICHE_FLUFF({sorted(set(AI_CLICHE_FLUFF_RE.findall(pub + chr(10) + di)))[:4]})")
         if ARABIC_OR_ZWNJ_RE.search(pub + "\n" + di):
             errs.append("P1:ARABIC_OR_ZWNJ")
-        if has_whiplash(desc) or any(has_whiplash(f.get("answer") or "") for f in faqs):
+        if has_whiplash(desc) or has_whiplash(di) or any(has_whiplash(f.get("answer") or "") for f in faqs):
             errs.append("P1:REGISTER_WHIPLASH")
         dup_idx = [i for i, f in enumerate(faqs) if faq_counts[(f.get("answer") or "").strip()] >= 2]
         if dup_idx:

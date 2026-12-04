@@ -2376,7 +2376,14 @@ fn classic_button_text_and_icon(raw: &str) -> (String, Option<String>) {
         )
         .trim()
         .to_string();
-        return (fb, None);
+        let label = if !fb.is_empty() {
+            fb
+        } else if icon_id.is_some() {
+            "•".to_string()
+        } else {
+            String::new()
+        };
+        return (label, icon_id);
     }
     (clean, icon_id)
 }
@@ -3171,5 +3178,11 @@ mod tests {
         assert_eq!(kb_emoji.inline_keyboard[0][0].icon_custom_emoji_id.as_deref(), Some("5884343982816759327"));
         assert_eq!(kb_emoji.inline_keyboard[0][0].text, "اشتراک <شیر>");
         assert_eq!(kb_emoji.inline_keyboard[0][1].icon_custom_emoji_id.as_deref(), Some("5235472087652510235"));
+        // 9. Emoji-only classic button preserves icon_custom_emoji_id and non-empty fallback label
+        let emoji_only = "<tg-button-row><tg-button type=\"callback_data\" data=\"ask:add\">![](tg://emoji?id=5235472087652510235)</tg-button></tg-button-row>";
+        let (_, mk_eo) = extract_tg_button_rows(emoji_only, |_| None);
+        let kb_eo = mk_eo.expect("emoji-only classic button must not be dropped");
+        assert!(!kb_eo.inline_keyboard[0][0].text.is_empty());
+        assert_eq!(kb_eo.inline_keyboard[0][0].icon_custom_emoji_id.as_deref(), Some("5235472087652510235"));
     }
 }

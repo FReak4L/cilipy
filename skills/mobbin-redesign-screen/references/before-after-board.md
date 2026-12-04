@@ -18,7 +18,7 @@ The board is the skill's `assets/board.html`. Copy it next to the two pane image
 
 Rects are percentages of the pane, so they hold at any capture scale. Each row's crops are cut from the same two panes, so a move needs no screenshot of its own.
 
-A rect is measured, never estimated from the picture: the element's bounding rectangle from the browser for a codebase or live page, or the node's bounds for a design file, each divided by the pane's size. Where nothing can measure it, as on an image-only source, the entry carries no rect for that pane. The badge and the row's lead-in still say which part, and the row's crops are cut from the region you can name. A loose crop reads fine; a guessed outline reads broken.
+A rect is measured, never estimated from the picture: the element's bounding rectangle from the browser for a codebase or live page, or the node's bounds for a design file, each divided by the pane's size. Where nothing can measure an outline, as on an image-only source, omit `before`/`after` outline rects and optionally supply loose crop bounds (`beforeCrop`/`afterCrop`); `board.html` renders crops from those bounds or cleanly falls back to text-only notes when no bounds exist. A loose crop reads fine; a guessed outline reads broken.
 
 ## Capture
 

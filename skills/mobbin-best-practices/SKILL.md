@@ -50,7 +50,7 @@ Use the quoted replies word for word.
 
 - **Give the tool's reason, never a guess.** If it gave none, say so.
 - **Don't work around it.** No answer from memory, web search or other connector in Mobbin's place.
-- **Remember it.** After a refusal, say so up front on the next request that needs the MCP instead of calling it again. Carry on once the user says it's fixed.
+- **Remember it.** After a connection or auth refusal, say so up front on the next request that needs the MCP instead of calling it again until the user says it's fixed. For temporary rate limits (such as deep-search caps), standard searches still work and calls may resume after the stated reset window.
 - **Weak results aren't a failure.** Few or loose matches mean the MCP works, so never call it broken.
 
 ## Connection check

@@ -76,7 +76,7 @@ Single-select, in this order, each description one short sentence:
 2. **Stay within the collection.** "Build from what it shows, even one app." For this run the bar drops to one product: build any move, or in explore any side, that one collection product shows, as an example rather than precedent. In explore, each side becomes a variation, and a one-app variation follows that app across the screen as [variations.md](variations.md) sets out. A problem no collection screen shows keeps its report entry as one that stayed. Leave this option out when it would build nothing: no collection screen shows anything the target needs, or in explore the only side it shows is the baseline's.
 3. **I'll add to the collection.** "I'll wait, then read it again." Wait, and read the collection again when the user says it's ready. For saves described in words, the label is **I'll save more**.
 
-Without a question tool, put the same three in a text round that asks for a word, and build nothing before the answer. If the call fails or returns no answer, stay within the collection, since that goes no further than the user asked.
+Without a question tool—or if the question tool fails or returns no answer—put the same three options in a text round that asks for a choice, and build nothing until the user answers.
 
 ## When a search joins
 

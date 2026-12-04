@@ -108,7 +108,7 @@ Then check the variations against each other, not against BEFORE. The captures a
 
 ## 6. The variations board
 
-Copy the skill's `assets/variations.html` next to the captures, fill in its JSON and change nothing else. Capture it as [before-after-board.md](before-after-board.md) captures its board. The mockups, their captures and this board are the only files written to disk.
+Copy the skill's `assets/variations.html` next to the captures, fill in its JSON and change nothing else. Capture it as [before-after-board.md](before-after-board.md) captures its board. Final deliverables written to disk are limited to the mockups, their captures, and this board (downloaded reference images are permitted as intermediate working files).
 
 - **Panes.** BEFORE, then one pane per variation, headed by its letter alone. Above each screen sit the entry's name, what-it-does line and References line (each app's `mobbin_url`), so a reader meets the direction before the picture.
 - **The rest of the JSON.** The title, the axis line, the theme and the meta line ("iOS paywall, 3 variations, 7 references").

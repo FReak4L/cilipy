@@ -29,7 +29,7 @@
         --gray-150: #ededed;
         --gray-200: #e5e5e5;
         --gray-300: #d4d4d4;
-        --gray-400: #a3a3a3;
+        --gray-400: #666666;
         --gray-500: #737373;
         --gray-600: #525252;
         --gray-700: #404040;
@@ -347,14 +347,39 @@
       document.getElementById("meta").textContent = data.meta ?? "";
       if (data.title !== undefined) document.title = data.title;
 
+      function safeHref(raw) {
+        try {
+          const u = new URL(String(raw || ""), window.location.href);
+          return u.protocol === "https:" || u.protocol === "http:" ? u.href : "#";
+        } catch {
+          return "#";
+        }
+      }
+
+      function safeImgSrc(raw) {
+        const s = String(raw || "").trim();
+        if (/^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+        if (/^(?:https?:\/\/|\.{0,2}\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./:?&=%#+-]+$/.test(s)) return s;
+        if (/^[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|gif)$/i.test(s)) return s;
+        return "";
+      }
+
       const panes = {
         before: document.getElementById("img-before"),
         after: document.getElementById("img-after"),
       };
-      panes.before.src = data.panes.before;
-      panes.after.src = data.panes.after;
+      panes.before.setAttribute("src", safeImgSrc(data.panes.before));
+      panes.after.setAttribute("src", safeImgSrc(data.panes.after));
 
-      await Promise.all([sized(panes.before), sized(panes.after)]);
+      try {
+        await Promise.all([sized(panes.before), sized(panes.after)]);
+      } catch (err) {
+        const rows = document.getElementById("rows");
+        const msg = document.createElement("p");
+        msg.className = "line";
+        msg.textContent = `Could not load board image: ${err.message}`;
+        rows.append(msg);
+      }
       markPanes();
       buildRows();
 
@@ -362,6 +387,8 @@
       function markPanes() {
         for (const side of ["before", "after"]) {
           const pane = document.getElementById(`pane-${side}`);
+          const paneW = pane.clientWidth || 480;
+          const paneH = pane.clientHeight || 800;
           for (const move of data.moves) {
             const rect = move[side];
             if (rect === undefined) continue;
@@ -371,12 +398,13 @@
             callout.style.top = `${rect.y}%`;
             callout.style.width = `${rect.w}%`;
             callout.style.height = `${rect.h}%`;
-            callout.innerHTML = `<span class="disc">${move.n}</span>`;
-            // The pane clips at its edge. A part touching an edge keeps its gap on the other sides only,
-            // and its badge moves to the nearest outside corner that has room, so it never covers the part.
-            const badge = callout.querySelector(".disc");
-            const atTop = rect.y < 1,
-              atLeft = rect.x < 1;
+            const badge = document.createElement("span");
+            badge.className = "disc";
+            badge.textContent = String(move.n ?? "");
+            callout.append(badge);
+            // The pane clips at its edge. Use rendered pixel space so badges never clip off-pane.
+            const atTop = (rect.y / 100) * paneH < 28,
+              atLeft = (rect.x / 100) * paneW < 28;
             const atBottom = rect.y + rect.h > 99,
               atRight = rect.x + rect.w > 99;
             if (atTop) {
@@ -408,17 +436,31 @@
         for (const move of data.moves) {
           const row = document.createElement("div");
           row.className = "row";
-          row.innerHTML = `
-            <div class="row-text">
-              <span class="disc">${move.n}</span>
-              <div><p class="lead"></p><p class="line"></p><p class="refs"></p></div>
-            </div>
-            <div data-crop="before"></div>
-            <div class="chevron">&rsaquo;</div>
-            <div data-crop="after"></div>`;
-          row.querySelector(".lead").textContent = move.lead;
-          row.querySelector(".line").textContent = move.line;
-          fillRefs(row.querySelector(".refs"), move.refs ?? []);
+          const rowText = document.createElement("div");
+          rowText.className = "row-text";
+          const disc = document.createElement("span");
+          disc.className = "disc";
+          disc.textContent = String(move.n ?? "");
+          const textWrap = document.createElement("div");
+          const leadEl = document.createElement("p");
+          leadEl.className = "lead";
+          leadEl.textContent = move.lead ?? "";
+          const lineEl = document.createElement("p");
+          lineEl.className = "line";
+          lineEl.textContent = move.line ?? "";
+          const refsEl = document.createElement("p");
+          refsEl.className = "refs";
+          textWrap.append(leadEl, lineEl, refsEl);
+          rowText.append(disc, textWrap);
+          const beforeSlot = document.createElement("div");
+          beforeSlot.dataset.crop = "before";
+          const chevron = document.createElement("div");
+          chevron.className = "chevron";
+          chevron.textContent = "\u203a";
+          const afterSlot = document.createElement("div");
+          afterSlot.dataset.crop = "after";
+          row.append(rowText, beforeSlot, chevron, afterSlot);
+          fillRefs(refsEl, move.refs ?? []);
           rows.append(row);
 
           // Both crops in a row share one height, so the pair reads as one comparison.
@@ -427,17 +469,23 @@
           const notes = [];
           for (const side of ["before", "after"]) {
             const slot = row.querySelector(`[data-crop="${side}"]`);
-            if (move[side] === undefined) {
+            const rect = move[side] ?? move[`${side}Crop`];
+            if (rect === undefined || !panes[side].naturalWidth) {
               const note = missingNote(side);
               notes.push(note);
               slot.append(note);
               continue;
             }
             boxes[side] = cropBox(side);
-            regions[side] = regionOf(panes[side], move[side]);
+            regions[side] = regionOf(panes[side], rect);
             slot.append(boxes[side]);
           }
-          const width = Object.values(boxes)[0].clientWidth;
+          const boxVals = Object.values(boxes);
+          if (boxVals.length === 0) {
+            for (const note of notes) note.style.height = `${CROP_MIN_HEIGHT}px`;
+            continue;
+          }
+          const width = boxVals[0].clientWidth;
           const height = Math.min(
             CROP_MAX_HEIGHT,
             ...Object.values(regions).map((region) => (width * region.height) / region.width)
@@ -474,7 +522,8 @@
         const box = document.createElement("div");
         box.className = "crop";
         const img = document.createElement("img");
-        img.src = data.panes[side];
+        img.setAttribute("src", safeImgSrc(data.panes[side]));
+        img.alt = "";
         box.append(img);
         return box;
       }
@@ -493,17 +542,30 @@
         refs.forEach((ref, i) => {
           if (i > 0) el.append(" \u00b7 ");
           const a = document.createElement("a");
-          a.href = ref.url;
+          a.setAttribute("href", safeHref(ref.url));
           a.target = "_blank";
-          a.rel = "noopener";
+          a.rel = "noopener noreferrer";
           a.textContent = ref.app;
           el.append(a);
         });
       }
 
       function sized(img) {
-        if (img.complete && img.naturalWidth > 0) return Promise.resolve();
-        return new Promise((resolve) => img.addEventListener("load", resolve, { once: true }));
+        if (img.complete) {
+          return img.naturalWidth > 0 ? Promise.resolve() : Promise.reject(new Error(img.getAttribute("src") || "empty src"));
+        }
+        return new Promise((resolve, reject) => {
+          const onLoad = () => {
+            img.removeEventListener("error", onError);
+            resolve();
+          };
+          const onError = () => {
+            img.removeEventListener("load", onLoad);
+            reject(new Error(img.getAttribute("src") || "image load failed"));
+          };
+          img.addEventListener("load", onLoad, { once: true });
+          img.addEventListener("error", onError, { once: true });
+        });
       }
     </script>
   </body>
