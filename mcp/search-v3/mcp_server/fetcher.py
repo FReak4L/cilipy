@@ -15,7 +15,7 @@ try:
     from curl_cffi import CurlOpt
 except Exception:  # pragma: no cover
     CurlOpt = None  # type: ignore[assignment]
-from curl_cffi.requests import AsyncSession
+from curl_cffi.requests import AsyncSession, Cookies
 from lxml import html as lxml_html
 
 from core.constants import H2_TRANSPORT_ERROR_SIGNATURES
@@ -398,7 +398,7 @@ async def _read_bounded_body(
     try:
         if hasattr(resp, "aiter_content"):
             aiter = resp.aiter_content().__aiter__()
-            while True:
+            while total < max_bytes:
                 if deadline is not None:
                     rem_time = deadline - asyncio.get_running_loop().time()
                     if rem_time <= 0:
@@ -417,7 +417,7 @@ async def _read_bounded_body(
                 rem = max_bytes - total
                 if rem <= 0:
                     break
-                if len(chunk) > rem:
+                if len(chunk) >= rem:
                     chunks.append(chunk[:rem])
                     total += rem
                     break
@@ -437,12 +437,13 @@ async def _curl_get(
     max_redirects: int = 6,
     resolve_entries: list[str] | None = None,
 ) -> _BoundedHttpResponse:
-    """GET via BoringSSL curl_cffi with DNS-pinned CURLOPT_RESOLVE, hop-by-hop SSRF validation, total deadline, and H2->H1 fallback."""
+    """GET via BoringSSL curl_cffi with DNS-pinned CURLOPT_RESOLVE, domain-scoped cookies, hop-by-hop SSRF validation, total deadline, and H2->H1 fallback."""
     if resolve_entries is None:
         current_url, current_resolve = await validate_public_url_resolved(url)
     else:
         current_url, current_resolve = url, list(resolve_entries)
     deadline = asyncio.get_running_loop().time() + float(timeout)
+    cookie_jar = Cookies()
     for _ in range(max_redirects + 1):
         rem_time = deadline - asyncio.get_running_loop().time()
         if rem_time <= 0:
@@ -452,6 +453,7 @@ async def _curl_get(
             "impersonate": "chrome124",
             "timeout": timeout,
             "allow_redirects": False,
+            "cookies": cookie_jar,
         }
         if current_resolve and CurlOpt is not None:
             session_kwargs["curl_options"] = {CurlOpt.RESOLVE: current_resolve}
@@ -467,6 +469,13 @@ async def _curl_get(
                 status = int(resp.status_code)
                 hdrs = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
                 final_u = str(getattr(resp, "url", None) or current_url)
+                # Merge domain/path-scoped cookies from this session into the shared jar
+                # so subsequent eligible redirect hops keep them without leaking cross-origin.
+                sess_cookies = getattr(session, "cookies", None)
+                sess_jar = getattr(sess_cookies, "jar", None)
+                if sess_jar is not None:
+                    for c in sess_jar:
+                        cookie_jar.jar.set_cookie(c)
                 if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
                     await _abort_response(resp)
                     return status, hdrs, final_u, b""
