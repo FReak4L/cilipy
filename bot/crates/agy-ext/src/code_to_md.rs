@@ -1101,7 +1101,7 @@ pub async fn pack_to_markdown(opts: &PackOptions) -> Result<PackResult, String> 
     }
 
     if let Some(ref out_p) = opts.output_path {
-        write_no_symlink(out_p, md.as_bytes())
+        write_no_symlink(out_p, md.as_bytes(), None)
             .map_err(|e| format!("failed to write {}: {e}", out_p.display()))?;
     }
 
@@ -1571,11 +1571,49 @@ fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<()
 }
 
 /// Write bytes to `dest` without following a symlink at `dest` (CWE-22/CWE-59).
+/// When `confined_root` is `Some(root)`, also rejects any symlinked ancestor or parent directory
+/// escaping `root` before creating directories or opening `dest` (protecting post-command writes
+/// such as `verify_project` against symlinks created during command execution).
 /// On Unix, opens `dest` directly with `O_NOFOLLOW` so symlinks are rejected atomically by the
-/// kernel (`ELOOP`, eliminating TOCTOU) while preserving any existing file's inode, UID, GID,
-/// permission bits, and POSIX ACLs intact (CWE-732).
-fn write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
+/// kernel (`ELOOP`) while preserving any existing file's inode, UID, GID, mode, and ACLs (CWE-732).
+fn write_no_symlink(dest: &Path, bytes: &[u8], confined_root: Option<&Path>) -> Result<(), String> {
+    if let Some(root) = confined_root {
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|e| format!("failed canonicalizing root {}: {e}", root.display()))?;
+        check_dest_within_canonical_root(dest, &canon_root)?;
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(rel) = parent
+                    .strip_prefix(&canon_root)
+                    .or_else(|_| parent.strip_prefix(root))
+                {
+                    let mut walk = canon_root.clone();
+                    for comp in rel.components() {
+                        walk.push(comp);
+                        if let Ok(meta) = std::fs::symlink_metadata(&walk) {
+                            if meta.file_type().is_symlink() {
+                                return Err(format!(
+                                    "refusing to traverse symlinked ancestor {}",
+                                    walk.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("failed canonicalizing parent {}: {e}", parent.display()))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(format!(
+                        "refusing write outside workspace root {} for {}",
+                        canon_root.display(),
+                        dest.display()
+                    ));
+                }
+            }
+        }
+    } else if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
@@ -2049,7 +2087,8 @@ pub async fn verify_project(opts: &VerifyOptions) -> Result<VerifyResult, String
     }
 
     if let Some(ref err_p) = opts.errors_md_path {
-        write_no_symlink(err_p, md.as_bytes())
+        let confined = (!opts.allow_root).then_some(ws_root.as_path());
+        write_no_symlink(err_p, md.as_bytes(), confined)
             .map_err(|e| format!("failed writing {}: {e}", err_p.display()))?;
     }
 
