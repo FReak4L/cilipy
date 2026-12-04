@@ -764,6 +764,14 @@ async fn dispatch_tool_call(
                                             format!("Error: attachment path is not valid UTF-8: {item}"),
                                         );
                                     };
+                                    if canon_str.trim() != canon_str {
+                                        return err_text(
+                                            id,
+                                            format!(
+                                                "Error: attachment path has leading or trailing whitespace: {item}"
+                                            ),
+                                        );
+                                    }
                                     canon_items.push(Value::String(canon_str.to_string()));
                                 }
                                 Err(e) => return err_text(id, e),
@@ -1404,6 +1412,35 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("escapes workspace"));
+
+            // CodeRabbit Round 2 regression: symlink to file with trailing whitespace must be rejected
+            // so prepend_packed_attachments().trim() cannot redirect to an unvalidated symlink.
+            let trailing_file = sub.join("report ");
+            std::fs::write(&trailing_file, "safe").unwrap();
+            let alias_link = sub.join("alias");
+            std::os::unix::fs::symlink(&trailing_file, &alias_link).unwrap();
+            let bad_ws_attach = handle_mcp_request_with_privileges(
+                &json!({
+                    "jsonrpc": "2.0", "id": 232, "method": "tools/call",
+                    "params": {
+                        "name": "oh_delegate_agent",
+                        "arguments": {
+                            "cwd": "sub",
+                            "task": "read alias",
+                            "attach_paths": ["alias"]
+                        }
+                    }
+                }),
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(bad_ws_attach["result"]["isError"], json!(true));
+            assert!(bad_ws_attach["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("whitespace"));
         }
 
         // Thread 4 regression: oh_delegate_agent attach_paths outside workspace must be blocked

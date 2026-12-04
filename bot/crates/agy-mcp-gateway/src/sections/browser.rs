@@ -417,9 +417,23 @@ fn pinned_session_hosts() -> &'static dashmap::DashMap<String, (String, Option<I
     MAP.get_or_init(dashmap::DashMap::new)
 }
 
+fn non_owner_session_locks() -> &'static dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>> {
+    static MAP: std::sync::OnceLock<
+        dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(dashmap::DashMap::new)
+}
+
+fn session_mutex_for(session: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    non_owner_session_locks()
+        .entry(session.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 fn non_owner_ephemeral_profile_dir(state_dir: &Path, session: &str) -> PathBuf {
     state_dir
-        .join("browser_profiles")
+        .join("browser_ephemeral_profiles")
         .join(format!("{session}-ephemeral"))
 }
 
@@ -830,10 +844,19 @@ pub async fn call_browser_tool(
                 .ok_or_else(|| "url is required".to_string())?;
             let (safe_url, host, pinned_ip) =
                 validate_browser_url_resolved(raw_url, principal.is_owner).await?;
-            // For non-owners, only restart an existing session when the pinned `(host, ip)`
-            // changes (so same-host navigation keeps full in-memory + cookie state). When no
-            // explicit profile is passed, bind a session-scoped ephemeral profile directory so
-            // cookies/storage also survive cross-host pin restarts until `action="close"`.
+            // For non-owners, serialize open/close per scoped session so concurrent calls cannot
+            // delete an active session's ephemeral profile or clear its newly recorded host pin.
+            let _session_guard = if !principal.is_owner {
+                let mtx = session_mutex_for(&session);
+                Some(mtx.lock_owned().await)
+            } else {
+                None
+            };
+            // Only restart an existing non-owner session when the pinned `(host, ip)` changes
+            // (so same-host navigation keeps full in-memory + cookie state). When no explicit
+            // profile is passed, bind a session-scoped ephemeral profile directory under
+            // `browser_ephemeral_profiles/` so cookies/storage also survive cross-host pin restarts
+            // until `action="close"`.
             let pin_key = (host.clone(), pinned_ip);
             if !principal.is_owner {
                 let needs_restart = match pinned_session_hosts().get(&session) {
@@ -1079,6 +1102,12 @@ pub async fn call_browser_tool(
                     Ok(json!({"title": String::from_utf8_lossy(&out).trim()}))
                 }
                 "close" => {
+                    let _session_guard = if !principal.is_owner {
+                        let mtx = session_mutex_for(&session);
+                        Some(mtx.lock_owned().await)
+                    } else {
+                        None
+                    };
                     let out = run_cmd_bounded(
                         &agent_browser_bin(),
                         &["--session".into(), session.clone(), "close".into()],
@@ -1122,9 +1151,6 @@ pub async fn call_browser_tool(
                         for ent in rd.flatten() {
                             if ent.path().is_dir() {
                                 let name = ent.file_name().to_string_lossy().into_owned();
-                                if name.ends_with("-ephemeral") {
-                                    continue;
-                                }
                                 if let Some(ref pfx) = non_owner_prefix {
                                     if let Some(stripped) = name.strip_prefix(pfx) {
                                         profs.push(stripped.to_string());
@@ -1230,5 +1256,16 @@ mod tests {
         assert!(pin_args.contains("MAP metadata.google.internal ~NOTFOUND"));
         assert!(pin_args.contains("MAP 169.254.169.254 ~NOTFOUND"));
         assert!(pin_args.contains("MAP example.com 93.184.216.34"));
+
+        // CodeRabbit Round 2 regression: ephemeral session profiles live in a separate directory tree
+        // (`browser_ephemeral_profiles`) so explicit profiles ending in `-ephemeral` never collide.
+        let state_tmp = tempfile::tempdir().unwrap();
+        let ephem_dir = non_owner_ephemeral_profile_dir(state_tmp.path(), &guest_sess);
+        assert!(ephem_dir.starts_with(state_tmp.path().join("browser_ephemeral_profiles")));
+        assert!(!ephem_dir.starts_with(state_tmp.path().join("browser_profiles")));
+        // Per-session mutex returns the same Arc for concurrent open/close serialization
+        let m1 = session_mutex_for(&guest_sess);
+        let m2 = session_mutex_for(&guest_sess);
+        assert!(std::sync::Arc::ptr_eq(&m1, &m2));
     }
 }
