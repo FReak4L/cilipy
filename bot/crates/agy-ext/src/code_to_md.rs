@@ -1281,6 +1281,12 @@ pub struct VerifyOptions {
     pub timeout_secs: u64,
     #[serde(default)]
     pub errors_md_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_root: bool,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub tainted: bool,
 }
 
 fn default_verify_timeout() -> u64 {
@@ -1295,6 +1301,9 @@ impl VerifyOptions {
             run_tests: false,
             timeout_secs: default_verify_timeout(),
             errors_md_path: None,
+            allow_root: false,
+            workspace_root: None,
+            tainted: false,
         }
     }
 }
@@ -1381,6 +1390,9 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
     let Some(re) = error_loc_re() else {
         return String::new();
     };
+    let Ok(canon_proj) = std::fs::canonicalize(project_dir) else {
+        return String::new();
+    };
     let mut seen = BTreeSet::new();
     let mut out = String::new();
     for cap in re.captures_iter(output) {
@@ -1409,13 +1421,19 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
                 project_dir.join(p)
             }
         };
-        let Ok(src) = std::fs::read_to_string(&candidate) else {
+        let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_cand.starts_with(&canon_proj) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&canon_cand) else {
             continue;
         };
         let lines: Vec<&str> = src.lines().collect();
         let start = line_no.saturating_sub(5).max(1);
         let end = (line_no + 4).min(lines.len());
-        let lang = lang_for_path(&candidate);
+        let lang = lang_for_path(&canon_cand);
         let _ = writeln!(out, "#### `{file_raw}:{line_no}`\n```{lang}");
         for ln in start..=end {
             let marker = if ln == line_no { ">>>" } else { "   " };
@@ -1426,7 +1444,7 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
             break;
         }
     }
-    out
+    redact_secrets_in_text(&out)
 }
 
 /// Run auto-detected or explicit verification commands on a project and produce a structured `errors.md`.
@@ -1443,68 +1461,76 @@ pub async fn verify_project(opts: &VerifyOptions) -> Result<VerifyResult, String
         return Err("no verification commands detected or provided for this project".to_string());
     }
 
-    let timeout = std::time::Duration::from_secs(opts.timeout_secs.clamp(5, 300));
+    let ws_root = opts
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| opts.project_dir.clone());
+    let timeout_secs = opts.timeout_secs.clamp(5, 300);
     let mut checks = Vec::with_capacity(cmds.len());
     let mut all_passed = true;
 
     for cmd in &cmds {
-        let start = std::time::Instant::now();
-        let mut child = tokio::process::Command::new("bash");
-        child
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&opts.project_dir)
-            .env("PATH", format!("/root/.cargo/bin:{}", std::env::var("PATH").unwrap_or_default()));
-
-        let out = tokio::time::timeout(timeout, child.output()).await;
-        let duration_ms = start.elapsed().as_millis();
-
-        match out {
-            Ok(Ok(res)) => {
-                let code = res.status.code().unwrap_or(-1);
-                let passed = res.status.success();
-                if !passed {
-                    all_passed = false;
-                }
-                let mut combined = String::new();
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                if !stdout.trim().is_empty() {
-                    combined.push_str(stdout.trim());
-                    combined.push('\n');
-                }
-                if !stderr.trim().is_empty() {
-                    combined.push_str(stderr.trim());
-                }
-                checks.push(VerifyCheckOutput {
-                    command: cmd.clone(),
-                    exit_code: code,
-                    passed,
-                    duration_ms,
-                    output: redact_secrets_in_text(&combined),
-                });
-            }
-            Ok(Err(e)) => {
+        let guard_ctx = crate::command_guard::CommandGuardContext {
+            allow_root: opts.allow_root,
+            cwd: &opts.project_dir,
+            workspace_root: &ws_root,
+            tainted: opts.tainted,
+            interactive: false,
+        };
+        match crate::command_guard::evaluate_command(cmd, &guard_ctx) {
+            crate::command_guard::CommandVerdict::Allowed => {}
+            crate::command_guard::CommandVerdict::Denied { rule, reason } => {
                 all_passed = false;
                 checks.push(VerifyCheckOutput {
                     command: cmd.clone(),
-                    exit_code: -1,
+                    exit_code: 126,
                     passed: false,
-                    duration_ms,
-                    output: format!("Failed to spawn command: {e}"),
+                    duration_ms: 0,
+                    output: format!("CommandGuard blocked ({rule}): {reason}"),
                 });
+                continue;
             }
-            Err(_) => {
+            crate::command_guard::CommandVerdict::NeedsApproval { risk, reason, .. } => {
                 all_passed = false;
                 checks.push(VerifyCheckOutput {
                     command: cmd.clone(),
-                    exit_code: 124,
+                    exit_code: 126,
                     passed: false,
-                    duration_ms,
-                    output: format!("Command timed out after {}s", timeout.as_secs()),
+                    duration_ms: 0,
+                    output: format!("CommandGuard requires approval ({risk}): {reason}"),
                 });
+                continue;
             }
         }
+
+        let exec_opts = crate::exec_backend::ExecOptions::for_shell(
+            cmd.clone(),
+            opts.project_dir.clone(),
+            ws_root.clone(),
+            timeout_secs,
+            opts.allow_root,
+        );
+        let outcome = crate::exec_backend::run_exec_command(&exec_opts).await;
+        let code = outcome.exit_code.unwrap_or(if outcome.timed_out { 124 } else { -1 });
+        let passed = !outcome.timed_out && code == 0;
+        if !passed {
+            all_passed = false;
+        }
+        let mut combined = String::new();
+        if !outcome.stdout.trim().is_empty() {
+            combined.push_str(outcome.stdout.trim());
+            combined.push('\n');
+        }
+        if !outcome.stderr.trim().is_empty() {
+            combined.push_str(outcome.stderr.trim());
+        }
+        checks.push(VerifyCheckOutput {
+            command: cmd.clone(),
+            exit_code: code,
+            passed,
+            duration_ms: outcome.elapsed_ms,
+            output: redact_secrets_in_text(&combined),
+        });
     }
 
     let mut md = String::with_capacity(4096);
@@ -1660,6 +1686,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
 
         let err_md = dir.path().join("errors.md");
         let mut vopts = VerifyOptions::new(dir.path().to_path_buf());
+        vopts.allow_root = true;
         vopts.errors_md_path = Some(err_md.clone());
         let res1 = verify_project(&vopts).await.unwrap();
         assert!(!res1.passed);
@@ -1670,6 +1697,16 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
         let res2 = verify_project(&vopts).await.unwrap();
         assert!(res2.passed);
         assert!(res2.errors_md.contains("Verification Passed"));
+
+        // C1 regression guard: CommandGuard blocks non-root sensitive commands & snippet extractor rejects outside paths
+        let mut guarded = VerifyOptions::new(dir.path().to_path_buf());
+        guarded.allow_root = false;
+        guarded.commands = vec!["cat /etc/agy-telegram/bot.env".to_string()];
+        let res3 = verify_project(&guarded).await.unwrap();
+        assert!(!res3.passed);
+        assert!(res3.checks[0].output.contains("CommandGuard blocked"));
+        let outside_snip = extract_error_snippets(dir.path(), "/etc/passwd:1: error: boom", 3);
+        assert!(outside_snip.is_empty());
     }
 
     #[tokio::test]

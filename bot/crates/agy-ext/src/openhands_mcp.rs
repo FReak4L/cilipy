@@ -72,35 +72,83 @@ impl OpenHandsMcpContext {
         }
     }
 
-    fn resolve_cwd(&self, args: &Value) -> PathBuf {
-        match args
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    fn resolve_scoped_path(
+        &self,
+        raw: Option<&str>,
+        allow_root: bool,
+    ) -> std::result::Result<PathBuf, String> {
+        let candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
             Some(p) => self.workspace.join(p),
             None => self.workspace.clone(),
+        };
+        if allow_root {
+            return Ok(candidate);
+        }
+        let ws = std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        let resolved = match std::fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(_) => {
+                // Normalize lexical `..` first, then canonicalize the nearest existing ancestor
+                // so a symlink inside workspace pointing outside cannot be bypassed via non-existent children.
+                let mut norm = PathBuf::new();
+                for comp in candidate.components() {
+                    match comp {
+                        std::path::Component::ParentDir => {
+                            norm.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => norm.push(other.as_os_str()),
+                    }
+                }
+                let mut cur = norm.as_path();
+                let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                let mut base = None;
+                while !cur.exists() {
+                    let Some(name) = cur.file_name() else {
+                        break;
+                    };
+                    tail.push(name.to_os_string());
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    cur = parent;
+                }
+                if cur.exists() {
+                    if let Ok(canon_parent) = std::fs::canonicalize(cur) {
+                        let mut full = canon_parent;
+                        for part in tail.into_iter().rev() {
+                            full.push(part);
+                        }
+                        base = Some(full);
+                    }
+                }
+                base.unwrap_or(norm)
+            }
+        };
+        if resolved.starts_with(&ws) {
+            Ok(resolved)
+        } else {
+            Err(format!(
+                "Error: path '{}' escapes workspace '{}' without root access.",
+                candidate.display(),
+                ws.display()
+            ))
         }
     }
 
-    fn resolve_path(&self, raw: Option<&str>) -> PathBuf {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
-            Some(p) => self.workspace.join(p),
-            None => self.workspace.clone(),
-        }
+    fn resolve_cwd(&self, args: &Value, allow_root: bool) -> std::result::Result<PathBuf, String> {
+        self.resolve_scoped_path(args.get("cwd").and_then(Value::as_str), allow_root)
     }
 
-    fn tool_cfg(&self, cwd: PathBuf) -> AgentTurnConfig {
+    fn tool_cfg(&self, cwd: PathBuf, allow_root: bool) -> AgentTurnConfig {
         AgentTurnConfig {
             engine_id: "openhands".to_string(),
             model: "openhands-mcp".to_string(),
             system_prompt: String::new(),
             cwd,
             workspace_root: self.workspace.clone(),
-            allow_root: true,
+            allow_root,
             allow_sandbox: true,
             agent_mode: true,
             mcp_config_path: self.mcp_config.clone(),
@@ -446,9 +494,19 @@ pub fn openhands_mcp_tools_schema() -> Value {
     ])
 }
 
-/// Handle a single JSON-RPC 2.0 request for the `openhands` MCP server.
+/// Handle a single JSON-RPC 2.0 request for the `openhands` MCP server (trusted stdio).
 /// Returns `None` for notifications (requests without `id`).
 pub async fn handle_mcp_request(req: &Value, ctx: &OpenHandsMcpContext) -> Option<Value> {
+    handle_mcp_request_with_privileges(req, ctx, true).await
+}
+
+/// Handle a single JSON-RPC 2.0 request with explicit caller privilege (`allow_root`).
+/// Network/gateway callers MUST pass the authenticated principal's `allow_root_access`.
+pub async fn handle_mcp_request_with_privileges(
+    req: &Value,
+    ctx: &OpenHandsMcpContext,
+    allow_root: bool,
+) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -484,7 +542,7 @@ pub async fn handle_mcp_request(req: &Value, ctx: &OpenHandsMcpContext) -> Optio
         "tools/call" => {
             let tname = params.get("name").and_then(Value::as_str).unwrap_or("");
             let targs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            dispatch_tool_call(id, tname, &targs, ctx).await
+            dispatch_tool_call(id, tname, &targs, ctx, allow_root).await
         }
         other => json!({
             "jsonrpc": "2.0",
@@ -516,7 +574,12 @@ fn err_text(id: Value, text: String) -> Value {
 
 fn tool_reply(id: Value, text: String) -> Value {
     let trimmed = text.trim_start();
-    if trimmed.starts_with("Error:") || trimmed.starts_with("Error ") {
+    if trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("Permission denied:")
+        || trimmed.starts_with("Access denied:")
+        || trimmed.starts_with("Blocked:")
+    {
         err_text(id, text)
     } else {
         ok_text(id, text)
@@ -543,9 +606,13 @@ async fn dispatch_tool_call(
     tname: &str,
     targs: &Value,
     ctx: &OpenHandsMcpContext,
+    allow_root: bool,
 ) -> Value {
-    let cwd = ctx.resolve_cwd(targs);
-    let cfg = ctx.tool_cfg(cwd.clone());
+    let cwd = match ctx.resolve_cwd(targs, allow_root) {
+        Ok(p) => p,
+        Err(e) => return err_text(id, e),
+    };
+    let cfg = ctx.tool_cfg(cwd.clone(), allow_root);
 
     match tname {
         "oh_file_editor" => {
@@ -629,7 +696,13 @@ async fn dispatch_tool_call(
             tool_reply(id, out)
         }
         "oh_microagents" => {
-            let root = ctx.resolve_path(targs.get("path").and_then(Value::as_str));
+            let root = match ctx.resolve_scoped_path(
+                targs.get("path").and_then(Value::as_str),
+                allow_root,
+            ) {
+                Ok(p) => p,
+                Err(e) => return err_text(id, e),
+            };
             let prompt = targs.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
             let out = tokio::task::spawn_blocking(move || {
                 crate::openhands::load_repo_microagents(&root, &prompt)
@@ -653,6 +726,17 @@ async fn dispatch_tool_call(
                 .unwrap_or("");
             if raw_task.trim().is_empty() {
                 return err_text(id, "Error: 'task' must not be empty.".to_string());
+            }
+            if !allow_root {
+                for key in ["attachments", "files", "context_paths"] {
+                    if let Some(arr) = targs.get(key).and_then(Value::as_array) {
+                        for item in arr.iter().filter_map(Value::as_str) {
+                            if let Err(e) = ctx.resolve_scoped_path(Some(item), false) {
+                                return err_text(id, e);
+                            }
+                        }
+                    }
+                }
             }
             let task = prepend_packed_attachments(raw_task, targs, &cwd).await;
             let max_steps = targs.get("max_steps").and_then(Value::as_u64).map(|n| n as usize);
@@ -692,7 +776,7 @@ async fn dispatch_tool_call(
                             &ctx.mcp_config,
                             &ctx.skills_dir,
                             session_key,
-                            true,
+                            allow_root,
                             true,
                             true,
                             max_steps,
@@ -722,7 +806,7 @@ async fn dispatch_tool_call(
                             &ctx.skills_dir,
                             &ctx.state_dir,
                             session_key,
-                            true,
+                            allow_root,
                             true,
                             true,
                             max_steps,
@@ -763,7 +847,13 @@ async fn dispatch_tool_call(
             }
         }
         "oh_dev_loop" => {
-            let project_dir = ctx.resolve_path(targs.get("project_dir").and_then(Value::as_str));
+            let project_dir = match ctx.resolve_scoped_path(
+                targs.get("project_dir").and_then(Value::as_str),
+                allow_root,
+            ) {
+                Ok(p) => p,
+                Err(e) => return err_text(id, e),
+            };
             let task = targs.get("task").and_then(Value::as_str).unwrap_or("");
             if task.trim().is_empty() {
                 return err_text(id, "Error: 'task' must not be empty.".to_string());
@@ -823,7 +913,7 @@ async fn dispatch_tool_call(
                             &ctx.mcp_config,
                             &ctx.skills_dir,
                             None,
-                            true,
+                            allow_root,
                             true,
                             true,
                             step_budget,
@@ -852,7 +942,7 @@ async fn dispatch_tool_call(
                             &ctx.skills_dir,
                             &ctx.state_dir,
                             None,
-                            true,
+                            allow_root,
                             true,
                             true,
                             step_budget,
@@ -1154,5 +1244,95 @@ mod tests {
         .unwrap();
         assert!(me["result"]["content"][0]["text"].as_str().unwrap().contains("1 succeeded, 0 failed"));
         assert!(std::fs::read_to_string(dir.path().join("extra.py")).unwrap().contains("VAL = 42"));
+    }
+
+    #[tokio::test]
+    async fn openhands_mcp_enforces_non_root_confinement_c2() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret_file = outside.path().join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_VALUE").unwrap();
+        let ctx = test_ctx(&dir);
+
+        // Non-root caller must be blocked from passing cwd outside workspace
+        let bad_cwd = handle_mcp_request_with_privileges(
+            &json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {
+                    "name": "oh_glob_files",
+                    "arguments": { "cwd": outside.path().to_string_lossy(), "pattern": "*" }
+                }
+            }),
+            &ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_cwd["result"]["isError"], json!(true));
+        assert!(bad_cwd["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("escapes workspace"));
+
+        // Non-root caller must be blocked from reading files outside workspace via oh_file_editor
+        let bad_read = handle_mcp_request_with_privileges(
+            &json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {
+                    "name": "oh_file_editor",
+                    "arguments": { "command": "view", "path": secret_file.to_string_lossy() }
+                }
+            }),
+            &ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_read["result"]["isError"], json!(true));
+        assert!(!bad_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TOP_SECRET_VALUE"));
+
+        // Non-root caller must be blocked from oh_microagents outside workspace
+        let bad_micro = handle_mcp_request_with_privileges(
+            &json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {
+                    "name": "oh_microagents",
+                    "arguments": { "path": outside.path().to_string_lossy() }
+                }
+            }),
+            &ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_micro["result"]["isError"], json!(true));
+
+        // Non-root caller must be blocked from symlink escaping workspace even for non-existent child
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("escape_link");
+            std::os::unix::fs::symlink(outside.path(), &link_path).unwrap();
+            let bad_sym = handle_mcp_request_with_privileges(
+                &json!({
+                    "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                    "params": {
+                        "name": "oh_microagents",
+                        "arguments": { "path": link_path.join("nonexistent_child").to_string_lossy() }
+                    }
+                }),
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(bad_sym["result"]["isError"], json!(true));
+            assert!(bad_sym["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes workspace"));
+        }
     }
 }

@@ -11,10 +11,11 @@ pub const DEFAULT_TOOL_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 
 /// Hard-denied path fragments that NO remote MCP caller may read, write, or inspect.
 const FORBIDDEN_PATH_FRAGMENTS: &[&str] = &[
-    "/var/lib/agy-telegram/accounts",
+    "/var/lib/agy-telegram",
+    "/etc/agy-telegram",
+    "/root/agy-stack/config/bot",
+    "/root/.gemini/config/mcp_config.json",
     "antigravity-oauth-token",
-    "/etc/agy-telegram/bot.env",
-    "/root/agy-stack/config/bot/bot.env",
     "mcp-ai-memory.env",
     "grok_oauth.json",
     "grok_bot_oauth.json",

@@ -2121,6 +2121,9 @@ pub(crate) async fn invoke_configured_mcp(
             "Permission denied: calling MCP server '{server_name}' requires root_access."
         );
     }
+    if !allow_root && server_name == "skills-catalog" && tool_name == "install_skill" {
+        return "Permission denied: skills-catalog:install_skill requires root_access.".to_string();
+    }
     let srv_opt = match get_mcp_server_raw(mcp_config_path, server_name) {
         Ok(s) => s,
         Err(e) => return format!("Error reading MCP config: {}", redact_secrets_in_text(&e.to_string())),
@@ -4221,12 +4224,18 @@ async fn execute_core_agent_tool(
         }
 
         "verify_project" => {
+            if !cfg.can_exec() {
+                return "[status: error] Permission denied: verify_project requires sandbox_exec or root_access.".to_string();
+            }
             let raw_dir = args.get("project_dir").and_then(Value::as_str).unwrap_or("");
             let project_dir = match resolve_tool_path(raw_dir, &cfg.cwd, &cfg.workspace_root, cfg.allow_root, true) {
                 Ok(p) => p,
                 Err(e) => return format!("[status: error] {e}"),
             };
             let mut opts = crate::code_to_md::VerifyOptions::new(project_dir);
+            opts.allow_root = cfg.allow_root;
+            opts.workspace_root = Some(cfg.workspace_root.clone());
+            opts.tainted = state.is_tainted();
             if let Some(arr) = arg_array(args, "commands") {
                 opts.commands = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
             }

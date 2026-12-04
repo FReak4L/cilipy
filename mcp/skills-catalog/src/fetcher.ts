@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { CatalogSkill, folderRawUrl, rawUrl } from "./catalog.js";
 
 const UA = "skills-mcp/0.1 (+https://github.com/gengirish/skills-mcp)";
@@ -75,24 +75,31 @@ export async function downloadSkillFolder(
   skill: CatalogSkill,
   targetDir: string
 ): Promise<string[]> {
+  const safeRoot = path.resolve(targetDir);
   const written: string[] = [];
 
   async function walk(remoteSubPath: string, localSubDir: string) {
     const entries = await listFolder(skill, remoteSubPath);
     for (const e of entries) {
       const relName = e.name;
-      const localPath = path.join(localSubDir, relName);
+      const localPath = path.resolve(localSubDir, relName);
+      if (localPath !== safeRoot && !localPath.startsWith(safeRoot + path.sep)) {
+        throw new Error(`Refusing unsafe skill entry path outside target: ${relName}`);
+      }
       if (e.type === "dir") {
         await walk(e.path, localPath);
       } else if (e.type === "file" && e.download_url) {
+        if (!e.download_url.startsWith("https://raw.githubusercontent.com/")) {
+          throw new Error(`Refusing untrusted skill download URL: ${e.download_url}`);
+        }
         await downloadFileTo(e.download_url, localPath);
-        written.push(path.relative(targetDir, localPath));
+        written.push(path.relative(safeRoot, localPath));
       }
     }
   }
 
   const startFolder = skill.repoPath.split("/").slice(0, -1).join("/");
-  await walk(startFolder, targetDir);
+  await walk(startFolder, safeRoot);
   return written;
 }
 
@@ -115,10 +122,34 @@ export function defaultIdeTarget(ide: string | undefined): string {
   }
 }
 
+function resolveRealOrParent(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const tail: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const realBase = realpathSync(cur);
+  return tail.length ? path.join(realBase, ...tail) : realBase;
+}
+
 export function ensureSafeTarget(targetDir: string): string {
   if (!path.isAbsolute(targetDir)) {
     throw new Error(`Target directory must be absolute: ${targetDir}`);
   }
-  if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true });
-  return targetDir;
+  const resolved = resolveRealOrParent(targetDir);
+  const allowedRoots = [process.env.HOME, process.env.USERPROFILE, process.env.SKILLS_INSTALL_ROOT]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .map((v) => resolveRealOrParent(v));
+  if (
+    allowedRoots.length === 0 ||
+    !allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep))
+  ) {
+    throw new Error(`Target directory escapes allowed install roots: ${resolved}`);
+  }
+  if (!existsSync(resolved)) mkdirSync(resolved, { recursive: true });
+  return resolved;
 }

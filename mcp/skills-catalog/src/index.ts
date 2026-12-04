@@ -310,10 +310,13 @@ server.tool(
     const baseDir = target_dir
       ? target_dir
       : defaultIdeTarget(ide ?? "cursor");
-    const finalDir = path.join(baseDir, skill.slug);
 
     try {
-      ensureSafeTarget(baseDir);
+      const safeBase = ensureSafeTarget(baseDir);
+      const finalDir = path.resolve(safeBase, skill.slug);
+      if (!finalDir.startsWith(safeBase + path.sep)) {
+        throw new Error(`Unsafe skill slug escapes target directory: ${skill.slug}`);
+      }
       const files = await downloadSkillFolder(skill, finalDir);
       return {
         content: [
