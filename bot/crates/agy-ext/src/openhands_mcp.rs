@@ -986,6 +986,7 @@ async fn dispatch_tool_call(
                     &ctx.mcp_config,
                     &ctx.skills_dir,
                     &ctx.state_dir,
+                    allow_root,
                     rx,
                 )
                 .await

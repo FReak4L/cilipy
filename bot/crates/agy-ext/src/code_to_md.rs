@@ -1151,17 +1151,46 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
     results
 }
 
-fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<(), String> {
-    let mut cur = dest.parent().unwrap_or(dest);
+fn resolve_prospective_path(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let mut norm = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    let mut cur = norm.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
         let Some(parent) = cur.parent() else {
             break;
         };
         cur = parent;
     }
-    let canon_ancestor = std::fs::canonicalize(cur)
-        .map_err(|e| format!("failed canonicalizing unpack ancestor {}: {e}", cur.display()))?;
-    if !canon_ancestor.starts_with(canon_root) {
+    if cur.exists() {
+        let mut base = std::fs::canonicalize(cur)
+            .map_err(|e| format!("failed canonicalizing ancestor {}: {e}", cur.display()))?;
+        for part in tail.into_iter().rev() {
+            base.push(part);
+        }
+        return Ok(base);
+    }
+    Ok(norm)
+}
+
+fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<(), String> {
+    let resolved_dest = resolve_prospective_path(dest)?;
+    if !resolved_dest.starts_with(canon_root) {
         return Err(format!(
             "refusing unpack path '{}' escaping target root via symlinked ancestor",
             dest.display()
@@ -1213,7 +1242,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
             .await
             .map_err(|e| format!("failed to create target_dir: {e}"))?;
     }
-    let canon_root = std::fs::canonicalize(&opts.target_dir).unwrap_or_else(|_| opts.target_dir.clone());
+    let canon_root = resolve_prospective_path(&opts.target_dir)?;
 
     let mut created = 0usize;
     let mut updated = 0usize;
@@ -1766,6 +1795,32 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
             assert_eq!(ures.skipped, 1);
             assert_eq!(ures.created, 0);
             assert!(!outside.path().join("nested").exists());
+
+            // Thread #96.2 regression: dry_run preview into a brand-new nonexistent target_dir succeeds
+            let new_target = dir.path().join("brand_new_proj");
+            assert!(!new_target.exists());
+            let dry_res = unpack_from_markdown(&UnpackOptions {
+                target_dir: new_target.clone(),
+                markdown: "### `src/main.rs`\n```rust\nfn main() {}\n```\n".to_string(),
+                dry_run: true,
+            })
+            .await
+            .unwrap();
+            assert_eq!(dry_res.created, 1);
+            assert_eq!(dry_res.skipped, 0);
+            assert!(!new_target.exists(), "dry_run must not create target_dir");
+
+            // Thread #96.3 regression: 0700 project dir created by service succeeds when allow_root=true
+            use std::os::unix::fs::PermissionsExt;
+            let priv_proj = TempDir::new().unwrap();
+            std::fs::set_permissions(priv_proj.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(priv_proj.path().join("ok.py"), "x = 1\n").unwrap();
+            let mut root_vopts = VerifyOptions::new(priv_proj.path().to_path_buf());
+            root_vopts.allow_root = true;
+            root_vopts.commands = vec!["python3 -c \"open('build_out.txt','w').write('ok')\"".to_string()];
+            let priv_res = verify_project(&root_vopts).await.unwrap();
+            assert!(priv_res.passed, "expected trusted allow_root=true verify to pass on 0700 dir: {}", priv_res.errors_md);
+            assert!(priv_proj.path().join("build_out.txt").exists());
         }
     }
 
