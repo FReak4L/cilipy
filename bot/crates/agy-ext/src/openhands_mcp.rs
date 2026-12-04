@@ -77,10 +77,19 @@ impl OpenHandsMcpContext {
         raw: Option<&str>,
         allow_root: bool,
     ) -> std::result::Result<PathBuf, String> {
+        self.resolve_scoped_path_from(&self.workspace, raw, allow_root)
+    }
+
+    fn resolve_scoped_path_from(
+        &self,
+        base_dir: &Path,
+        raw: Option<&str>,
+        allow_root: bool,
+    ) -> std::result::Result<PathBuf, String> {
         let candidate = match raw.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
-            Some(p) => self.workspace.join(p),
-            None => self.workspace.clone(),
+            Some(p) => base_dir.join(p),
+            None => base_dir.to_path_buf(),
         };
         if allow_root {
             return Ok(candidate);
@@ -89,41 +98,33 @@ impl OpenHandsMcpContext {
         let resolved = match std::fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(_) => {
-                // Normalize lexical `..` first, then canonicalize the nearest existing ancestor
-                // so a symlink inside workspace pointing outside cannot be bypassed via non-existent children.
-                let mut norm = PathBuf::new();
+                // Resolve existing symlink components BEFORE applying `..` so symlinks
+                // inside workspace or cwd cannot escape via lexical normalization.
+                let mut cur = PathBuf::new();
                 for comp in candidate.components() {
                     match comp {
-                        std::path::Component::ParentDir => {
-                            norm.pop();
-                        }
+                        std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+                        std::path::Component::RootDir => cur.push(comp.as_os_str()),
                         std::path::Component::CurDir => {}
-                        other => norm.push(other.as_os_str()),
-                    }
-                }
-                let mut cur = norm.as_path();
-                let mut tail: Vec<std::ffi::OsString> = Vec::new();
-                let mut base = None;
-                while !cur.exists() {
-                    let Some(name) = cur.file_name() else {
-                        break;
-                    };
-                    tail.push(name.to_os_string());
-                    let Some(parent) = cur.parent() else {
-                        break;
-                    };
-                    cur = parent;
-                }
-                if cur.exists() {
-                    if let Ok(canon_parent) = std::fs::canonicalize(cur) {
-                        let mut full = canon_parent;
-                        for part in tail.into_iter().rev() {
-                            full.push(part);
+                        std::path::Component::ParentDir => {
+                            if cur.exists() {
+                                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                                    cur = canon;
+                                }
+                            }
+                            cur.pop();
                         }
-                        base = Some(full);
+                        std::path::Component::Normal(part) => {
+                            cur.push(part);
+                            if cur.exists() {
+                                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                                    cur = canon;
+                                }
+                            }
+                        }
                     }
                 }
-                base.unwrap_or(norm)
+                cur
             }
         };
         if resolved.starts_with(&ws) {
@@ -744,18 +745,26 @@ async fn dispatch_tool_call(
             if raw_task.trim().is_empty() {
                 return err_text(id, "Error: 'task' must not be empty.".to_string());
             }
+            let mut effective_targs = targs.clone();
             if !allow_root {
                 for key in ["attach_paths", "attachments", "files", "context_paths"] {
                     if let Some(arr) = targs.get(key).and_then(Value::as_array) {
+                        let mut canon_items = Vec::with_capacity(arr.len());
                         for item in arr.iter().filter_map(Value::as_str) {
-                            if let Err(e) = ctx.resolve_scoped_path(Some(item), false) {
-                                return err_text(id, e);
+                            match ctx.resolve_scoped_path_from(&cwd, Some(item), false) {
+                                Ok(canon) => {
+                                    canon_items.push(Value::String(canon.to_string_lossy().into_owned()));
+                                }
+                                Err(e) => return err_text(id, e),
                             }
+                        }
+                        if let Some(obj) = effective_targs.as_object_mut() {
+                            obj.insert(key.to_string(), Value::Array(canon_items));
                         }
                     }
                 }
             }
-            let task = prepend_packed_attachments(raw_task, targs, &cwd).await;
+            let task = prepend_packed_attachments(raw_task, &effective_targs, &cwd).await;
             let max_steps = targs.get("max_steps").and_then(Value::as_u64).map(|n| n as usize);
             let requested_session_key = targs
                 .get("session_key")
@@ -1353,6 +1362,34 @@ mod tests {
             .unwrap();
             assert_eq!(bad_sym["result"]["isError"], json!(true));
             assert!(bad_sym["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("escapes workspace"));
+
+            // Wave 4 regression: relative attach_paths under cwd must be validated against cwd, not workspace root
+            let sub = dir.path().join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let sub_escape = sub.join("escape");
+            std::os::unix::fs::symlink(&secret_file, &sub_escape).unwrap();
+            let bad_cwd_attach = handle_mcp_request_with_privileges(
+                &json!({
+                    "jsonrpc": "2.0", "id": 231, "method": "tools/call",
+                    "params": {
+                        "name": "oh_delegate_agent",
+                        "arguments": {
+                            "cwd": "sub",
+                            "task": "read attached",
+                            "attach_paths": ["escape"]
+                        }
+                    }
+                }),
+                &ctx,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(bad_cwd_attach["result"]["isError"], json!(true));
+            assert!(bad_cwd_attach["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("escapes workspace"));

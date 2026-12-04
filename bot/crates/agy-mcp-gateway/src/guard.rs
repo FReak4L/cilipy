@@ -102,13 +102,26 @@ pub fn extract_verified_client_ip(
         }
     }
 
-    let caddy_peer_ip = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok());
+    // Prefer the rightmost non-loopback IP across ALL `X-Forwarded-For` headers so a client
+    // cannot forge `X-Real-IP: 127.0.0.1` or `X-Real-IP: 104.16.0.1` behind a reverse proxy.
+    let xff_upstream = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.rsplit(','))
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .find(|ip| !ip.is_loopback());
 
-    if let Some(upstream_ip) = caddy_peer_ip {
+    let resolved_upstream = xff_upstream.or_else(|| {
+        headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|s| s.parse::<IpAddr>().ok())
+    });
+
+    if let Some(upstream_ip) = resolved_upstream {
         if is_cloudflare_ip(upstream_ip) {
             if let Some(cf_ip) = headers
                 .get("cf-connecting-ip")
@@ -119,20 +132,8 @@ pub fn extract_verified_client_ip(
                 return (cf_ip.to_string(), IpSource::CloudflareEdge);
             }
         }
-        if upstream_ip.is_loopback() {
-            return (upstream_ip.to_string(), IpSource::Loopback);
-        }
+        // Never allow a forwarded header (`X-Real-IP: 127.0.0.1`) to grant `IpSource::Loopback`.
         return (upstream_ip.to_string(), IpSource::Direct);
-    }
-
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for part in xff.rsplit(',') {
-            if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                if !ip.is_loopback() {
-                    return (ip.to_string(), IpSource::Direct);
-                }
-            }
-        }
     }
 
     match peer {
@@ -485,6 +486,20 @@ mod tests {
         let (ip2, src2) = extract_verified_client_ip(Some(loopback), &cf_hdrs);
         assert_eq!(ip2, "198.51.100.77");
         assert_eq!(src2, IpSource::CloudflareEdge);
+
+        // Spoofed X-Real-IP: 127.0.0.1 or Cloudflare CIDR MUST NOT beat X-Forwarded-For or grant Loopback
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("x-real-ip", HeaderValue::from_static("104.16.0.1"));
+        spoof_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("1.2.3.4"));
+        spoof_hdrs.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.99"));
+        let (ip3, src3) = extract_verified_client_ip(Some(loopback), &spoof_hdrs);
+        assert_eq!(ip3, "198.51.100.99");
+        assert_eq!(src3, IpSource::Direct);
+
+        let mut spoof_lb = HeaderMap::new();
+        spoof_lb.insert("x-real-ip", HeaderValue::from_static("127.0.0.1"));
+        let (_, src4) = extract_verified_client_ip(Some(loopback), &spoof_lb);
+        assert_eq!(src4, IpSource::Direct);
     }
 
     #[tokio::test]

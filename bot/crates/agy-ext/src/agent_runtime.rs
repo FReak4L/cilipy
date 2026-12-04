@@ -239,7 +239,7 @@ pub struct AgentTurnConfig {
     pub mcp_config_path: PathBuf,
     pub skills_dir: PathBuf,
     pub state_dir: PathBuf,
-    /// Persistent multi-turn session key (e.g. `"uncensored_5541622063"`). `None` = one-shot isolated.
+    /// Persistent multi-turn session key (e.g. `"uncensored_1000000001"`). `None` = one-shot isolated.
     pub session_key: Option<String>,
     pub max_steps: usize,
     pub max_tokens: u32,
@@ -2800,8 +2800,16 @@ fn validate_pty_write_input(
             "CommandGuard DENIED process_manage.write: control characters (backspace/escape/etc.) are not allowed in PTY command input.".to_string(),
         );
     }
+    // Reject bare carriage returns (`\r` not paired with `\n`) because Linux PTY ICRNL
+    // translates `\r` into `\n`, allowing `\\\r` line-continuation smuggling.
+    let normalized_crlf = input.replace("\r\n", "\n");
+    if normalized_crlf.contains('\r') {
+        return Err(
+            "CommandGuard DENIED process_manage.write: bare carriage return (\\r) is not allowed in PTY command input.".to_string(),
+        );
+    }
     // Collapse intra-write backslash line continuations so split lines are checked as one command.
-    let collapsed = input.replace("\\\r\n", "").replace("\\\n", "");
+    let collapsed = normalized_crlf.replace("\\\n", "");
     if has_unclosed_shell_continuation(&collapsed) {
         return Err(
             "CommandGuard DENIED process_manage.write: trailing backslash or unclosed quote continuation across PTY writes is not allowed; send a complete command in one write.".to_string(),
@@ -9483,9 +9491,9 @@ hello world
         let obj = arg_object(&o_str, "arguments").unwrap();
         assert_eq!(obj["path"], "src/");
 
-        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/5541622063/588809940/\nPlease improve the file and upload it.";
+        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/1000000001/588809940/\nPlease improve the file and upload it.";
         let outbox = extract_outbox_dir(prompt).expect("outbox extracted");
-        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/5541622063/588809940");
+        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/1000000001/588809940");
         assert!(prompt_expects_file_delivery(prompt));
 
         let td = TempDir::new().unwrap();
@@ -10219,6 +10227,8 @@ Put any file you want delivered to the user in: {}/",
         assert!(validate_pty_write_input("cat \\", true, &guard_ctx).is_err());
         // Intra-write backslash continuation assembling hardline credential read must be denied
         assert!(validate_pty_write_input("cat \\\n/etc/agy-telegram/bot.env", true, &guard_ctx).is_err());
+        // Bare CR (`\\\r`) line-continuation smuggling must be denied
+        assert!(validate_pty_write_input("cat /etc/agy-tele\\\rgram/bot.\\\renv", true, &guard_ctx).is_err());
         // Unclosed quote across writes must be rejected
         assert!(validate_pty_write_input("cat '/etc/agy-telegram/", true, &guard_ctx).is_err());
         // Fragmented send_enter=false and control chars must be rejected

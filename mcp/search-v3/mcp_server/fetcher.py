@@ -497,7 +497,9 @@ async def _curl_get(
             "allow_redirects": False,
             "cookies": cookie_jar,
         }
-        if current_resolve and CurlOpt is not None:
+        if current_resolve:
+            if CurlOpt is None:
+                raise FetchError("curl_cffi.CurlOpt unavailable; cannot enforce SSRF DNS pinning")
             session_kwargs["curl_options"] = {CurlOpt.RESOLVE: current_resolve}
 
         async with AsyncSession(**session_kwargs) as session:

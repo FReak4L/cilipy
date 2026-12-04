@@ -401,8 +401,27 @@ fn host_pin_chrome_args(host: &str, ip: IpAddr) -> String {
         IpAddr::V6(v6) => format!("[{v6}]"),
     };
     format!(
-        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP {host} {ip_fmt}"
+        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP 169.254.169.254 ~NOTFOUND,MAP {host} {ip_fmt}"
     )
+}
+
+fn principal_browser_prefix(principal: &AuthenticatedPrincipal) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(principal.principal_id.as_bytes());
+    format!("p{}", hex::encode(&hash[..6]))
+}
+
+fn scoped_browser_ident(
+    principal: &AuthenticatedPrincipal,
+    raw: &str,
+    default: &str,
+) -> String {
+    let base = sanitize_ident(raw, default);
+    if principal.is_owner {
+        base
+    } else {
+        format!("{}-{base}", principal_browser_prefix(principal))
+    }
 }
 
 fn canonicalize_or_nearest_parent(path: &Path) -> PathBuf {
@@ -706,7 +725,8 @@ pub async fn call_browser_tool(
     args: &Value,
 ) -> std::result::Result<Value, String> {
     let envs = agent_browser_envs(state_dir);
-    let session = sanitize_ident(
+    let session = scoped_browser_ident(
+        principal,
         args.get("session").and_then(Value::as_str).unwrap_or("default"),
         "default",
     );
@@ -798,6 +818,17 @@ pub async fn call_browser_tool(
                 .ok_or_else(|| "url is required".to_string())?;
             let (safe_url, host, pinned_ip) =
                 validate_browser_url_resolved(raw_url, principal.is_owner).await?;
+            // For non-owners, close any existing session before reopening so Chrome always
+            // restarts with the freshly validated `--host-resolver-rules` pin.
+            if !principal.is_owner {
+                let _ = run_cmd_bounded(
+                    &agent_browser_bin(),
+                    &["--session".into(), session.clone(), "close".into()],
+                    &envs,
+                    10,
+                )
+                .await;
+            }
             let mut cmd_args = vec!["--session".to_string(), session];
             if host.parse::<IpAddr>().is_err() {
                 if let Some(ip) = pinned_ip {
@@ -806,7 +837,7 @@ pub async fn call_browser_tool(
                 }
             }
             if let Some(prof) = args.get("profile").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                let p_name = sanitize_ident(prof, "default");
+                let p_name = scoped_browser_ident(principal, prof, "default");
                 let p_dir = state_dir.join("browser_profiles").join(p_name);
                 let _ = std::fs::create_dir_all(&p_dir);
                 cmd_args.push("--profile".to_string());
@@ -1029,6 +1060,11 @@ pub async fn call_browser_tool(
                     Ok(json!({"closed": true, "output": String::from_utf8_lossy(&out).trim()}))
                 }
                 "close_all" => {
+                    if !principal.is_owner {
+                        return Err(
+                            "Permission denied: 'close_all' is restricted to Owner; use action='close' for your own session.".to_string(),
+                        );
+                    }
                     let out = run_cmd_bounded(
                         &agent_browser_bin(),
                         &["close".into(), "--all".into()],
@@ -1040,11 +1076,23 @@ pub async fn call_browser_tool(
                 }
                 "list_profiles" => {
                     let dir = state_dir.join("browser_profiles");
+                    let non_owner_prefix = if principal.is_owner {
+                        None
+                    } else {
+                        Some(format!("{}-", principal_browser_prefix(principal)))
+                    };
                     let mut profs = Vec::new();
                     if let Ok(rd) = std::fs::read_dir(&dir) {
                         for ent in rd.flatten() {
                             if ent.path().is_dir() {
-                                profs.push(ent.file_name().to_string_lossy().into_owned());
+                                let name = ent.file_name().to_string_lossy().into_owned();
+                                if let Some(ref pfx) = non_owner_prefix {
+                                    if let Some(stripped) = name.strip_prefix(pfx) {
+                                        profs.push(stripped.to_string());
+                                    }
+                                } else {
+                                    profs.push(name);
+                                }
                             }
                         }
                     }
@@ -1117,5 +1165,31 @@ mod tests {
             assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
             assert!(write_confined_file_no_follow(ws.path(), &fifo_path, b"NO_BLOCK").is_err());
         }
+
+        // Cross-principal browser session & profile isolation + metadata ~NOTFOUND pin
+        let owner_p = AuthenticatedPrincipal {
+            principal_id: "owner:1".into(),
+            label: "owner".into(),
+            auth_kind: crate::auth::AuthKind::ApiKey,
+            is_owner: true,
+            allow_write: true,
+            allow_exec: true,
+            allow_models_run: true,
+            allow_root_access: true,
+            sections: std::collections::BTreeSet::new(),
+            daily_ai_cap: None,
+            rpm_override: None,
+        };
+        let mut guest_p = owner_p.clone();
+        guest_p.principal_id = "key:guest-a".into();
+        guest_p.is_owner = false;
+        assert_eq!(scoped_browser_ident(&owner_p, "default", "default"), "default");
+        let guest_sess = scoped_browser_ident(&guest_p, "default", "default");
+        assert_ne!(guest_sess, "default");
+        assert!(guest_sess.ends_with("-default"));
+        let pin_args = host_pin_chrome_args("example.com", "93.184.216.34".parse().unwrap());
+        assert!(pin_args.contains("MAP metadata.google.internal ~NOTFOUND"));
+        assert!(pin_args.contains("MAP 169.254.169.254 ~NOTFOUND"));
+        assert!(pin_args.contains("MAP example.com 93.184.216.34"));
     }
 }

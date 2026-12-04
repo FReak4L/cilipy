@@ -184,7 +184,10 @@ fn dangerous_approval_rules() -> &'static [CompiledRule] {
 
 /// Normalize shell text (collapse line continuations & excessive whitespace) for deterministic matching.
 pub fn normalize_command(raw: &str) -> String {
-    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let joined = raw
+        .replace("\\\r\n", "")
+        .replace("\\\n", "")
+        .replace("\\\r", "");
     let mut out = String::with_capacity(joined.len());
     let mut prev_space = false;
     for ch in joined.chars() {
