@@ -1570,8 +1570,21 @@ fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<()
     Ok(())
 }
 
-/// Atomically write bytes to `dest` without following a symlink at `dest` (CWE-22/CWE-59).
+/// Atomically write bytes to `dest` without following a symlink at `dest` (CWE-22/CWE-59),
+/// preserving any existing destination's Unix permission bits before writing bytes (CWE-732).
 fn atomic_write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink {}", dest.display()));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(_) => None,
+    };
+    #[cfg(not(unix))]
     if let Ok(meta) = std::fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
             return Err(format!("refusing to write through symlink {}", dest.display()));
@@ -1598,8 +1611,21 @@ fn atomic_write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     );
     let tmp_path = dest.with_file_name(tmp_name);
     let mut guard = TempGuard(&tmp_path, true);
-    std::fs::write(&tmp_path, bytes)
-        .map_err(|e| format!("failed writing temp file {}: {e}", tmp_path.display()))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("failed writing temp file {}: {e}", tmp_path.display()))?;
+    }
     std::fs::rename(&tmp_path, dest)
         .map_err(|e| format!("failed renaming {} -> {}: {e}", tmp_path.display(), dest.display()))?;
     guard.1 = false;
