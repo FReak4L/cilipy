@@ -1,5 +1,42 @@
 # Changelog
 
+## [4.7.0](https://github.com/FReak4L/cilipy/compare/cilipy-v4.6.1...cilipy-v4.7.0) (2026-12-04)
+
+
+### Features
+
+* add digital-commerce-master 300-topic multi-tier skill ([a079e20](https://github.com/FReak4L/cilipy/commit/a079e202e4547ce6010e2e19f6cae758ca4d8d28))
+* add digital-commerce-master 300-topic multi-tier skill ([76b98ac](https://github.com/FReak4L/cilipy/commit/76b98ac8f1c66b7f5f1fb649d83517ed8bdb6de8))
+* **cognitive:** upgrade IQ/EQ reasoning, cognitive mapping, and behavioral steering v2 ([#102](https://github.com/FReak4L/cilipy/issues/102)) ([d120d5a](https://github.com/FReak4L/cilipy/commit/d120d5a4778e39aec352ab1a38a4e0f02057ae5c))
+* **md-coding-workmgmt:** flexible CommonMark/YAML parsers, atomic multi_edit, plumbing git checkpoints, and lean skill pack ([#104](https://github.com/FReak4L/cilipy/issues/104)) ([5fe1f56](https://github.com/FReak4L/cilipy/commit/5fe1f5675e61b61600a2d9fe41ebbf69cb7ebd86))
+* **optimizer:** server-side zero-bloat ContextVault + lossless observation masking + KV-cache prefix optimizer ([#105](https://github.com/FReak4L/cilipy/issues/105)) ([2b10749](https://github.com/FReak4L/cilipy/commit/2b10749e4057b5db2c06ca2605a724e536eb825d))
+* **skillhub:** v2 BM25F/fuzzy search, progressive disclosure, CWE-1427 airlock, and anti-loop hardening ([#103](https://github.com/FReak4L/cilipy/issues/103)) ([a73124f](https://github.com/FReak4L/cilipy/commit/a73124f23aa1b12014353a8b5a2baffcbbefeb5b))
+
+
+### Bug Fixes
+
+* resolve CodeRabbit, CodeQL DOM-XSS, and cross-spawn audit findings ([ce1a1eb](https://github.com/FReak4L/cilipy/commit/ce1a1ebc4c0efb5cc81a6100bb316023f31200e2))
+* resolve remaining 10 CodeRabbit review findings on PR [#94](https://github.com/FReak4L/cilipy/issues/94) ([276a6b9](https://github.com/FReak4L/cilipy/commit/276a6b98afe6a1cf32c0a7fca94c55b19e222d18))
+* **security:** address all 5 CodeRabbit review findings on Wave 1 ([c1f1d75](https://github.com/FReak4L/cilipy/commit/c1f1d758c9e283c5d99a93fe95485e3ea9c62db4))
+* **security:** address all 6 CodeRabbit findings on Wave 3 (PR [#98](https://github.com/FReak4L/cilipy/issues/98)) ([d6bbc89](https://github.com/FReak4L/cilipy/commit/d6bbc896c01ea3d42894797fbe23d4e9e72e9988))
+* **security:** address all 8 CodeRabbit findings on Wave 2 ([d6af819](https://github.com/FReak4L/cilipy/commit/d6af819d008d126128441e9fe44f684cb4dbd057))
+* **security:** address PR [#99](https://github.com/FReak4L/cilipy/issues/99) Round 2 CodeRabbit findings ([6003b12](https://github.com/FReak4L/cilipy/commit/6003b12b0694c9908e282f36d0ad6b954da96635))
+* **security:** address PR [#99](https://github.com/FReak4L/cilipy/issues/99) Round 3 CodeRabbit findings ([9c63256](https://github.com/FReak4L/cilipy/commit/9c63256058636b502d24bad7a564c961435d62f9))
+* **security:** address PR [#99](https://github.com/FReak4L/cilipy/issues/99) Round 4 CodeRabbit findings ([a53d6c0](https://github.com/FReak4L/cilipy/commit/a53d6c0a18a3cacba0a587660c56022835291dd9))
+* **security:** address PR [#99](https://github.com/FReak4L/cilipy/issues/99) Round 5 stability polish ([b2f65ab](https://github.com/FReak4L/cilipy/commit/b2f65ab3ae9bfaec8ed0f414ff31d82b677136c2))
+* **security:** anchor relative paths in resolve_prospective_path ([54dfc54](https://github.com/FReak4L/cilipy/commit/54dfc54906ab3c90b7ebcf9fddc4b0f0c1443082))
+* **security:** enforce AiModelRun cap on delegated tools, dry-run root preview, and uncensored verify privileges ([c3897b6](https://github.com/FReak4L/cilipy/commit/c3897b6956d434706be0eab61c8fa1c4dc46f9e9))
+* **security:** enforce verify sandbox, gateway privileges, and safe skill roots ([e36215b](https://github.com/FReak4L/cilipy/commit/e36215b78f399f3ac3da3748d0b23b7b6c894192))
+* **security:** enforce verify sandbox, gateway privileges, and safe skill roots ([87218eb](https://github.com/FReak4L/cilipy/commit/87218eb9ba1d4962e3fd69ec722f8d1a78d97235))
+* **security:** harden proxy IP trust, MCP resource RBAC, zip bombs, workflows, and widget ownership ([7ed5eb5](https://github.com/FReak4L/cilipy/commit/7ed5eb5a28a515e1184cca8c07350b7d296dd494))
+* **security:** harden proxy IP trust, MCP resource RBAC, zip bombs, workflows, and widget ownership ([1c3778d](https://github.com/FReak4L/cilipy/commit/1c3778d1ab9078caa9b73ce27c0c56f0d2e362e0))
+* **security:** harden PTY ACL, airlock, SSRF, OAuth redirects, and bwrap fail-closed ([f013c0a](https://github.com/FReak4L/cilipy/commit/f013c0a35cb3b5dc071a10c8b433336977d5455a))
+* **security:** harden PTY ACL, airlock, SSRF, OAuth redirects, and bwrap fail-closed ([46511ba](https://github.com/FReak4L/cilipy/commit/46511ba4fbd35fae7ac541299d098e934f7e1ab1))
+* **security:** harden Wave 4 MCP gateway, browser, proxy, and crawler boundaries ([#100](https://github.com/FReak4L/cilipy/issues/100)) ([b0ed97e](https://github.com/FReak4L/cilipy/commit/b0ed97e82de95c321b8e59817a3c636ab7d07977))
+* **security:** pre-release CWE-862/CWE-22/CWE-1427 hardening & PII scrub ([#106](https://github.com/FReak4L/cilipy/issues/106)) ([d90c7f9](https://github.com/FReak4L/cilipy/commit/d90c7f96eb00ebfc0bc08678f2bebe74c6ef8285))
+* **security:** reserve all zip entries including directories in shared recursive budget ([2d4e577](https://github.com/FReak4L/cilipy/commit/2d4e577621bad39cf5eae1db144b4bf2aec10b88))
+* **security:** Wave 5 ecosystem, CI/CD supply-chain, OAuth/HITL, and SSRF hardening ([#101](https://github.com/FReak4L/cilipy/issues/101)) ([6827b85](https://github.com/FReak4L/cilipy/commit/6827b8525447aad949f6e5a0a47c5b6087eec9dd))
+
 ## [4.6.1](https://github.com/FReak4L/cilipy/compare/cilipy-v4.6.0...cilipy-v4.6.1) (2026-11-27)
 
 
