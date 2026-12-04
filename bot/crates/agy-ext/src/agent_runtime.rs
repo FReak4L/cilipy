@@ -1530,7 +1530,7 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
                     "properties": {
                         "code": { "type": "string", "description": "Python 3 script importing agy_tools and printing a concise summary" },
                         "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
-                        "allow_network": { "type": "boolean", "description": "Allow outbound network in script (default true for root_access, false in sandbox)" }
+                        "allow_network": { "type": "boolean", "description": "Allow outbound network in script (default false; only honored for untainted root_access turns)" }
                     },
                     "required": ["code"]
                 }
@@ -2820,6 +2820,12 @@ fn validate_pty_write_input(
     };
     if !collapsed.trim().is_empty() {
         check_cmd(&collapsed)?;
+    }
+    for line in input.split(['\n', '\r']) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        check_cmd(line)?;
     }
     for line in collapsed.split(['\n', '\r']) {
         if line.trim().is_empty() {
@@ -10251,6 +10257,16 @@ Put any file you want delivered to the user in: {}/",
         assert!(forked.undo_edit(&fpath).is_ok(), "forked state must share edit history");
         assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "v1");
 
+        // Escaped backslash before newline must still check each raw PTY line independently
+        let non_root_guard = CommandGuardContext {
+            allow_root: false,
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            tainted: false,
+            interactive: false,
+        };
+        assert!(validate_pty_write_input("echo ok \\\\\nsudo id", true, &non_root_guard).is_err());
+
         // Tainted root turn must drop root access inside execute_code RPC calls too
         let cfg = test_cfg(&dir, true, false);
         let state = Arc::new(TurnRuntimeState::new());
@@ -10264,9 +10280,11 @@ Put any file you want delivered to the user in: {}/",
             &state,
         )
         .await;
+        let host_name = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
         assert!(
-            out.contains("escapes workspace") || out.contains("outside workspace") || out.contains("Permission denied") || out.contains("Error:"),
+            out.contains("Permission denied: path escapes workspace"),
             "expected tainted execute_code RPC read_file('/etc/hostname') to be confined, got: {out}"
         );
+        assert!(host_name.trim().is_empty() || !out.contains(host_name.trim()));
     }
 }

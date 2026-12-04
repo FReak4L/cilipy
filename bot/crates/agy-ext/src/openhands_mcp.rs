@@ -325,7 +325,7 @@ pub fn openhands_mcp_tools_schema() -> Value {
                     "code": { "type": "string", "description": "Python 3 script importing agy_tools and printing concise output" },
                     "cwd": { "type": "string", "description": "Working directory (default workspace)" },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
-                    "allow_network": { "type": "boolean", "description": "Allow outbound network (default true)" }
+                    "allow_network": { "type": "boolean", "description": "Allow outbound network (default false; only honored for untainted root_access turns)" }
                 },
                 "required": ["code"]
             }

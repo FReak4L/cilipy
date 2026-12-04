@@ -452,21 +452,169 @@ fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::r
         workspace.join(trimmed)
     };
     let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    // Reject symlink final components (including dangling symlinks) for non-owner callers
+    // using symlink_metadata (does not follow the link).
+    if !is_owner {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlink path '{}' is forbidden without root access",
+                    candidate.display()
+                ));
+            }
+        }
+    }
     let resolved = canonicalize_or_nearest_parent(&candidate);
     if is_forbidden_path(&resolved.to_string_lossy()) {
         return Err("Access to protected credential path is forbidden".to_string());
     }
-    if !is_owner && !resolved.starts_with(&ws_canon) {
-        return Err(format!(
-            "Path '{}' is outside workspace confinement",
-            candidate.display()
-        ));
+    if !is_owner {
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlink path '{}' is forbidden without root access",
+                    resolved.display()
+                ));
+            }
+        }
+        if !resolved.starts_with(&ws_canon) {
+            return Err(format!(
+                "Path '{}' is outside workspace confinement",
+                candidate.display()
+            ));
+        }
+        // Non-owner directory creation is performed via fd-anchored O_NOFOLLOW traversal
+        // at write time (`write_confined_file_no_follow`) to prevent TOCTOU symlink swaps.
+        return Ok(resolved);
     }
-    // Create parent directory ONLY after verifying workspace confinement
     if let Some(parent) = resolved.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     Ok(resolved)
+}
+
+#[cfg(unix)]
+fn create_confined_parent_dir_no_follow(
+    ws_canon: &Path,
+    rel_parent: &Path,
+) -> std::result::Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_ws = CString::new(ws_canon.as_os_str().as_bytes())
+        .map_err(|_| "Invalid NUL byte in workspace path".to_string())?;
+    let raw_root = unsafe {
+        libc::open(
+            c_ws.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        return Err(format!(
+            "Failed to open workspace directory '{}': {}",
+            ws_canon.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    for comp in rel_parent.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let c_seg = CString::new(seg.as_bytes())
+                    .map_err(|_| "Invalid NUL byte in directory segment".to_string())?;
+                let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if mk_rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(format!(
+                            "Failed to create confined directory segment '{}': {err}",
+                            seg.to_string_lossy()
+                        ));
+                    }
+                }
+                let next_raw = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    return Err(format!(
+                        "Refused confined directory traversal at '{}' (symlink/race blocked): {}",
+                        seg.to_string_lossy(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            }
+            _ => {
+                return Err("Invalid path component in confined workspace directory".to_string());
+            }
+        }
+    }
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn write_confined_file_no_follow(
+    workspace: &Path,
+    resolved: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let ws_canon = std::fs::canonicalize(workspace)
+        .map_err(|e| format!("Failed to canonicalize workspace: {e}"))?;
+    let rel = resolved.strip_prefix(&ws_canon).map_err(|_| {
+        format!(
+            "Path '{}' is outside workspace confinement",
+            resolved.display()
+        )
+    })?;
+    let file_name = rel
+        .file_name()
+        .ok_or_else(|| "Output path missing file name".to_string())?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_fd = create_confined_parent_dir_no_follow(&ws_canon, rel_parent)?;
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| "Invalid NUL byte in output filename".to_string())?;
+    let raw_file = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if raw_file < 0 {
+        return Err(format!(
+            "Refused confined file write (symlink blocked): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_file) });
+    file.write_all(bytes)
+        .map_err(|e| format!("Failed to save screenshot: {e}"))
+}
+
+#[cfg(not(unix))]
+fn write_confined_file_no_follow(
+    _workspace: &Path,
+    resolved: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    }
+    std::fs::write(resolved, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))
 }
 
 async fn run_cmd_bounded(
@@ -618,8 +766,12 @@ pub async fn call_browser_tool(
             cmd_args.extend(ssrf_flags);
             cmd_args.push(safe_url.clone());
             let png_bytes = run_cmd_bounded(&moli_bin(), &cmd_args, &moli_envs, 40).await?;
-            std::fs::write(&out_path, &png_bytes)
-                .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+            if principal.is_owner {
+                std::fs::write(&out_path, &png_bytes)
+                    .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+            } else {
+                write_confined_file_no_follow(workspace, &out_path, &png_bytes)?;
+            }
             Ok(json!({
                 "engine": "moli",
                 "url": safe_url,
@@ -775,12 +927,36 @@ pub async fn call_browser_tool(
             if full_page {
                 cmd_args.push("--full".to_string());
             }
-            cmd_args.push(out_path.to_string_lossy().into_owned());
-            let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
-            Ok(json!({
-                "saved_path": out_path.display().to_string(),
-                "output": String::from_utf8_lossy(&out).trim()
-            }))
+            if principal.is_owner {
+                cmd_args.push(out_path.to_string_lossy().into_owned());
+                let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
+                Ok(json!({
+                    "saved_path": out_path.display().to_string(),
+                    "output": String::from_utf8_lossy(&out).trim()
+                }))
+            } else {
+                // Capture to a private temporary file, then copy via fd-anchored O_NOFOLLOW
+                // so the external browser binary can never follow a workspace symlink/TOCTOU swap.
+                let tmp_dir = state_dir.join("browser_tmp");
+                std::fs::create_dir_all(&tmp_dir)
+                    .map_err(|e| format!("Failed to prepare browser_tmp dir: {e}"))?;
+                let tmp_file = tmp_dir.join(format!("shot-{}.png", uuid::Uuid::new_v4()));
+                cmd_args.push(tmp_file.to_string_lossy().into_owned());
+                let run_res = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await;
+                let png_bytes = match &run_res {
+                    Ok(_) => std::fs::read(&tmp_file)
+                        .map_err(|e| format!("Failed to read temporary screenshot: {e}")),
+                    Err(e) => Err(e.clone()),
+                };
+                let _ = std::fs::remove_file(&tmp_file);
+                let out = run_res?;
+                let bytes = png_bytes?;
+                write_confined_file_no_follow(workspace, &out_path, &bytes)?;
+                Ok(json!({
+                    "saved_path": out_path.display().to_string(),
+                    "output": String::from_utf8_lossy(&out).trim()
+                }))
+            }
         }
         "browser_eval" => {
             let expr = args
@@ -899,6 +1075,19 @@ mod tests {
             let resolved = resolve_workspace_file(ws.path(), "link/../shot.png", false).unwrap();
             let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
             assert_eq!(resolved, ws_canon.join("a").join("shot.png"));
+
+            // Dangling final symlink must be rejected for non-owners
+            let dangling = ws.path().join("dangling.png");
+            let outside_target = out_dir.path().join("pwn_target.png");
+            std::os::unix::fs::symlink(&outside_target, &dangling).unwrap();
+            assert!(resolve_workspace_file(ws.path(), "dangling.png", false).is_err());
+
+            // Confined no-follow write succeeds inside workspace and refuses symlink parent/target
+            let safe_nested = resolve_workspace_file(ws.path(), "sub/ok.png", false).unwrap();
+            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNGDATA").unwrap();
+            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNGDATA");
+            assert!(write_confined_file_no_follow(ws.path(), &ws_canon.join("dangling.png"), b"BAD").is_err());
+            assert!(!outside_target.exists());
         }
     }
 }

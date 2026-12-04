@@ -150,6 +150,23 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
 
         asyncio.run(_check_exact_cap())
 
+        # Unicode IDN hostnames must normalize to ASCII punycode for both URL and CURLOPT_RESOLVE
+        from mcp_server.fetcher import validate_public_url_resolved
+
+        idn_queries: list[str] = []
+
+        def _fake_idn_getaddrinfo(host, port, *args, **kwargs):
+            idn_queries.append(host)
+            return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+        with patch("mcp_server.fetcher.socket.getaddrinfo", side_effect=_fake_idn_getaddrinfo):
+            norm_url, res_entries = asyncio.run(
+                validate_public_url_resolved("https://bücher.example/test")
+            )
+        self.assertEqual(idn_queries, ["xn--bcher-kva.example"])
+        self.assertEqual(norm_url, "https://xn--bcher-kva.example/test")
+        self.assertEqual(res_entries, ["xn--bcher-kva.example:443:93.184.216.34"])
+
     def test_bounded_body_aborts_producer_and_preserves_charset_and_h2_fallback(self) -> None:
         from mcp_server.fetcher import _curl_get, _read_bounded_body, decode_bounded_html
 

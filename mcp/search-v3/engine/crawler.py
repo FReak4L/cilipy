@@ -224,7 +224,11 @@ class KatanaPipeline:
         async with sem:
             deadline = asyncio.get_running_loop().time() + 10.0
             try:
-                safe_url, resolve_entries = await validate_public_url_resolved(record.endpoint)
+                rem_dns = max(0.2, deadline - asyncio.get_running_loop().time())
+                safe_url, resolve_entries = await asyncio.wait_for(
+                    validate_public_url_resolved(record.endpoint),
+                    timeout=rem_dns,
+                )
                 effective_proxy = proxy_url
                 if effective_proxy:
                     p_scheme = urlparse(effective_proxy).scheme.lower()

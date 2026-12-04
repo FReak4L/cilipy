@@ -26,6 +26,7 @@ hex.workspace = true
 subtle.workspace = true
 bytes.workspace = true
 rand.workspace = true
+libc.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
