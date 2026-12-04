@@ -1120,7 +1120,7 @@ impl Account {
     pub fn masked_email(&self) -> Option<String> {
         self.email.as_deref().map(mask_email)
     }
-    /// `acc1 · ma…ei@gmail.com` (id always included so two similar labels never collide).
+    /// `acc1 · al…ce@example.com` (id always included so two similar labels never collide).
     pub fn display_name(&self) -> String {
         let l = self.label.trim();
         if l.is_empty() || l == self.id {
@@ -1134,7 +1134,7 @@ impl Account {
 }
 
 /// Masked e-mail for display: first two and last two characters of the local part
-/// (`ma…ei@gmail.com`), so different addresses with the same prefix stay distinguishable.
+/// (`al…ce@example.com`), so different addresses with the same prefix stay distinguishable.
 pub fn mask_email(e: &str) -> String {
     match e.split_once('@') {
         Some((user, dom)) => {
@@ -2387,8 +2387,8 @@ mod tests {
         // narrowed keywords: tool text mentioning billing / unavailable is not an account fault
         assert_eq!(classify_failure("MCP tool error: billing report unavailable", None, Some(0), true).action, FailureAction::Deliver);
         assert_eq!(classify_failure("agy exited without an answer (empty output)", None, Some(0), false).class, FailureClass::Crash);
-        assert_eq!(mask_email("mahdisoolei@gmail.com"), "ma…ei@gmail.com");
-        assert_ne!(mask_email("mahdisoolei@gmail.com"), mask_email("mahdisoleimanian18@gmail.com"));
+        assert_eq!(mask_email("alicesmith@example.com"), "al…th@example.com");
+        assert_ne!(mask_email("alicesmith@example.com"), mask_email("alicesmith18@example.com"));
         let dir = tempfile::TempDir::new().unwrap();
         let prim = dir.path().join("root");
         fs::create_dir_all(prim.join(".gemini/antigravity-cli")).unwrap();

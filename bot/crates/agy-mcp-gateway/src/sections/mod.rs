@@ -385,6 +385,27 @@ async fn call_openhands_inproc(
     tool: &str,
     args: Value,
 ) -> std::result::Result<Value, String> {
+    // CWE-862: `oh_pack_md` is ReadOnly when returning Markdown in-memory, but passing a non-empty
+    // `output_path` writes files to disk — enforce write scope & non-ReadOnly gateway mode!
+    if tool == "oh_pack_md" {
+        let has_output_path = args
+            .get("output_path")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_output_path {
+            if env.cfg_store.snapshot().mode == crate::config::GatewayMode::ReadOnly {
+                return Err(
+                    "Permission denied: oh_pack_md with output_path is blocked in Read-Only maintenance mode"
+                        .to_string(),
+                );
+            }
+            if !principal.allow_write {
+                return Err(
+                    "Permission denied: oh_pack_md with output_path requires write scope".to_string(),
+                );
+            }
+        }
+    }
     let rpc = json!({
         "jsonrpc": "2.0",
         "id": 1,
