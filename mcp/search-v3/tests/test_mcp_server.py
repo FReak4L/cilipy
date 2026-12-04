@@ -33,13 +33,41 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/",
             "http://192.168.1.1/",
+            "http://100.64.0.1/",
             "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
             "file:///etc/passwd",
             "ftp://example.com/file",
         ]
         for bad_url in forbidden:
             with self.assertRaises(FetchError, msg=f"Should have blocked {bad_url}"):
                 asyncio.run(validate_public_url(bad_url))
+
+    def test_ssrf_blocks_redirect_to_loopback_h3(self) -> None:
+        from mcp_server.fetcher import _curl_get
+
+        class _FakeRedirectResp:
+            status_code = 302
+            headers = {"Location": "http://127.0.0.1:8787/internal"}
+            url = "https://example.com/start"
+
+            async def aclose(self) -> None:
+                return None
+
+        class _FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, url, **kwargs):
+                return _FakeRedirectResp()
+
+        with patch("mcp_server.fetcher.AsyncSession", return_value=_FakeSession()):
+            with self.assertRaises(FetchError):
+                asyncio.run(_curl_get("https://example.com/start", timeout=5.0))
 
     def test_html_to_markdown_headings_and_links(self) -> None:
         sample_html = """

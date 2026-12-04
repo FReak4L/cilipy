@@ -211,23 +211,42 @@ class KatanaPipeline:
     ) -> None:
         if record.metadata.canonical_url or record.metadata.open_graph or record.forms:
             return
+        from mcp_server.fetcher import MAX_DOWNLOAD_BYTES, validate_public_url  # noqa: PLC0415
+
         async with sem:
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             try:
+                safe_url = await validate_public_url(record.endpoint)
                 async with AsyncSession(
                     impersonate="chrome",
                     proxies=proxies,
                     timeout=10.0,
-                    allow_redirects=True,
+                    allow_redirects=False,
                 ) as session:
-                    resp = await session.get(record.endpoint)
-                    if resp.status_code != 200:
-                        return
-                    content_type = str(resp.headers.get("content-type", "")).lower()
-                    if "html" not in content_type:
-                        return
+                    resp = await session.get(safe_url, stream=True)
+                    try:
+                        if resp.status_code != 200:
+                            return
+                        content_type = str(resp.headers.get("content-type", "")).lower()
+                        if "html" not in content_type:
+                            return
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in resp.aiter_content():
+                            if not chunk:
+                                continue
+                            rem = MAX_DOWNLOAD_BYTES - total
+                            if rem <= 0:
+                                break
+                            chunks.append(chunk[:rem])
+                            total += min(len(chunk), rem)
+                        html_text = b"".join(chunks).decode("utf-8", errors="replace")
+                    finally:
+                        aclose = getattr(resp, "aclose", None)
+                        if callable(aclose):
+                            await aclose()
                     forms, metadata = StructuralSchemaExtractor.extract_from_html(
-                        str(resp.url), resp.text
+                        str(resp.url or safe_url), html_text
                     )
                     if forms:
                         record.forms = forms

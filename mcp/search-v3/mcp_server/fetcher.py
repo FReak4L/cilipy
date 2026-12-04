@@ -70,8 +70,11 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -305,25 +308,92 @@ def _extract_section(markdown: str, section_query: str) -> str:
     return f"[Section {section_query!r} not found. Use headings_only=true to list available sections.]"
 
 
-async def _curl_get(url: str, *, timeout: float) -> Any:
-    """GET via BoringSSL curl_cffi with automatic HTTP/2 -> HTTP/1.1 fallback."""
+@dataclass(slots=True)
+class _BoundedHttpResponse:
+    url: str
+    status_code: int
+    headers: dict[str, str]
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+
+async def _read_bounded_body(resp: Any, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
+    """Stream response body up to `max_bytes` so huge payloads never exhaust RAM."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        if hasattr(resp, "aiter_content"):
+            async for chunk in resp.aiter_content():
+                if not chunk:
+                    continue
+                rem = max_bytes - total
+                if rem <= 0:
+                    break
+                if len(chunk) > rem:
+                    chunks.append(chunk[:rem])
+                    total += rem
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return b"".join(chunks)
+        raw = getattr(resp, "content", b"") or b""
+        return raw[:max_bytes]
+    finally:
+        aclose = getattr(resp, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+
+async def _curl_get(url: str, *, timeout: float, max_redirects: int = 6) -> _BoundedHttpResponse:
+    """GET via BoringSSL curl_cffi with hop-by-hop SSRF redirect validation and bounded body streaming."""
+    current_url = url
     async with AsyncSession(
         impersonate="chrome124",
         timeout=timeout,
-        allow_redirects=True,
-        max_redirects=6,
+        allow_redirects=False,
     ) as session:
-        try:
-            return await session.get(url, headers=_CHROME_HEADERS)
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if any(sig in err_msg for sig in H2_TRANSPORT_ERROR_SIGNATURES):
-                return await session.get(
-                    url,
-                    headers=_CHROME_HEADERS,
-                    http_version=HTTP_VERSION_1_1,
-                )
-            raise
+        for _ in range(max_redirects + 1):
+            try:
+                resp = await session.get(current_url, headers=_CHROME_HEADERS, stream=True)
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if any(sig in err_msg for sig in H2_TRANSPORT_ERROR_SIGNATURES):
+                    resp = await session.get(
+                        current_url,
+                        headers=_CHROME_HEADERS,
+                        http_version=HTTP_VERSION_1_1,
+                        stream=True,
+                    )
+                else:
+                    raise
+
+            status = int(resp.status_code)
+            hdrs = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
+            if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                aclose = getattr(resp, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+                next_url = urljoin(current_url, hdrs["location"].strip())
+                current_url = await validate_public_url(next_url)
+                continue
+
+            body = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES)
+            return _BoundedHttpResponse(
+                url=str(getattr(resp, "url", None) or current_url),
+                status_code=status,
+                headers=hdrs,
+                content=body,
+            )
+    raise FetchError(f"Too many redirects (>{max_redirects}) for {url}")
 
 
 async def fetch_url_content(

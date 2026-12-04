@@ -53,8 +53,8 @@ use crate::mcp_client::{global_mcp_pool, redact_secrets_in_text};
 use crate::mcp_config::{get_mcp_server_raw, list_mcp_servers};
 use crate::openhands::{self, EditHistory, TaskTracker};
 use crate::pty_manager::{
-    kill_session, list_sessions, poll_session, start_session, wait_session, write_session,
-    StartPtyRequest,
+    kill_session_for_owner, list_sessions, poll_session_for_owner, start_session,
+    wait_session_for_owner, write_session_for_owner, StartPtyRequest,
 };
 use crate::skills::validate_skill_slug;
 
@@ -2631,10 +2631,13 @@ pub async fn execute_agent_tool_with_state(
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(5, MAX_CODE_EXEC_TIMEOUT_SECS);
-        let allow_network = args
-            .get("allow_network")
-            .and_then(Value::as_bool)
-            .unwrap_or(cfg.allow_root);
+        let allow_network = if cfg.allow_root && !state.is_tainted() {
+            args.get("allow_network")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        } else {
+            false
+        };
 
         let cfg_clone = cfg.clone();
         let state_clone = Arc::clone(state);
@@ -2825,13 +2828,19 @@ async fn execute_core_agent_tool(
                 .clone()
                 .unwrap_or_else(|| cfg.engine_id.clone());
 
+            let owner_filter = if cfg.allow_root {
+                None
+            } else {
+                Some(owner_tag.as_str())
+            };
+
             match action {
                 "list" => list_sessions(&cfg.state_dir, &owner_tag).await,
                 "poll" | "log" => {
                     if session_id.trim().is_empty() {
                         return "Error: 'session_id' is required for poll/log.".to_string();
                     }
-                    match poll_session(&cfg.state_dir, session_id, lines).await {
+                    match poll_session_for_owner(&cfg.state_dir, session_id, lines, owner_filter).await {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
                     }
@@ -2841,7 +2850,7 @@ async fn execute_core_agent_tool(
                         return "Error: 'session_id' is required for wait.".to_string();
                     }
                     let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(30);
-                    match wait_session(&cfg.state_dir, session_id, timeout, lines).await {
+                    match wait_session_for_owner(&cfg.state_dir, session_id, timeout, lines, owner_filter).await {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
                     }
@@ -2851,9 +2860,37 @@ async fn execute_core_agent_tool(
                         return "Error: 'session_id' is required for write.".to_string();
                     }
                     let input = args.get("input").and_then(Value::as_str).unwrap_or("");
+                    if !input.trim().is_empty() {
+                        let guard_ctx = CommandGuardContext {
+                            allow_root: cfg.allow_root,
+                            cwd: &cfg.cwd,
+                            workspace_root: &cfg.workspace_root,
+                            tainted: state.is_tainted(),
+                            interactive: false,
+                        };
+                        match evaluate_command(input, &guard_ctx) {
+                            CommandVerdict::Allowed => {}
+                            CommandVerdict::Denied { rule, reason } => {
+                                return format!("CommandGuard DENIED process_manage.write ({rule}): {reason}");
+                            }
+                            CommandVerdict::NeedsApproval { risk, reason, .. } => {
+                                return format!(
+                                    "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
+                                );
+                            }
+                        }
+                    }
                     let send_enter = args.get("send_enter").and_then(Value::as_bool).unwrap_or(true);
                     let ctrl_c = args.get("ctrl_c").and_then(Value::as_bool).unwrap_or(false);
-                    match write_session(&cfg.state_dir, session_id, input, send_enter, ctrl_c).await
+                    match write_session_for_owner(
+                        &cfg.state_dir,
+                        session_id,
+                        input,
+                        send_enter,
+                        ctrl_c,
+                        owner_filter,
+                    )
+                    .await
                     {
                         Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                         Err(e) => e,
@@ -2863,7 +2900,7 @@ async fn execute_core_agent_tool(
                     if session_id.trim().is_empty() {
                         return "Error: 'session_id' is required for kill.".to_string();
                     }
-                    match kill_session(&cfg.state_dir, session_id).await {
+                    match kill_session_for_owner(&cfg.state_dir, session_id, owner_filter).await {
                         Ok(s) => s,
                         Err(e) => e,
                     }

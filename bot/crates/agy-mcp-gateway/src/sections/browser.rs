@@ -257,7 +257,33 @@ fn sanitize_ident(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Strict SSRF protection for remote browser requests.
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+/// Strict SSRF protection for remote browser requests (syntax & literal checks).
 pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Result<String, String> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -275,8 +301,21 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
     let host_l = host.trim_matches(['[', ']']).to_ascii_lowercase();
 
     // Cloud metadata endpoints are ALWAYS blocked even for Owner
-    if host_l == "169.254.169.254" || host_l == "metadata.google.internal" {
+    if host_l == "169.254.169.254"
+        || host_l == "fd00:ec2::254"
+        || host_l == "metadata.google.internal"
+    {
         return Err("Access to cloud metadata endpoint is forbidden".to_string());
+    }
+    if let Ok(ip) = host_l.parse::<IpAddr>() {
+        if let IpAddr::V6(v6) = ip {
+            if v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
+                return Err("Access to cloud metadata endpoint is forbidden".to_string());
+            }
+        }
+        if !is_owner && is_non_public_ip(ip) {
+            return Err(format!("SSRF guard: non-public IP '{ip}' blocked"));
+        }
     }
     if !is_owner {
         if host_l == "localhost"
@@ -285,22 +324,83 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
         {
             return Err(format!("SSRF guard: private/local host '{host_l}' blocked"));
         }
-        if let Ok(ip) = host_l.parse::<IpAddr>() {
-            let blocked = match ip {
-                IpAddr::V4(v4) => {
-                    v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                }
-                IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-            };
-            if blocked {
-                return Err(format!("SSRF guard: non-public IP '{ip}' blocked"));
-            }
-        }
     }
     Ok(parsed.to_string())
+}
+
+/// Async SSRF check that also resolves DNS and blocks any domain mapping to non-public IPs.
+async fn validate_browser_url_resolved(
+    raw_url: &str,
+    is_owner: bool,
+) -> std::result::Result<String, String> {
+    let safe = validate_browser_url(raw_url, is_owner)?;
+    let parsed = Url::parse(&safe).map_err(|e| format!("Invalid URL: {e}"))?;
+    let host_l = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host_l.parse::<IpAddr>().is_ok() {
+        return Ok(safe);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((host_l.as_str(), port))
+        .await
+        .map_err(|e| format!("SSRF guard: DNS resolution failed for '{host_l}': {e}"))?;
+    let mut saw_any = false;
+    for sa in addrs {
+        saw_any = true;
+        let ip = sa.ip();
+        if ip == IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
+            return Err("Access to cloud metadata endpoint is forbidden".to_string());
+        }
+        if !is_owner && is_non_public_ip(ip) {
+            return Err(format!(
+                "SSRF guard: host '{host_l}' resolved to non-public IP '{ip}'"
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!("SSRF guard: DNS returned no addresses for '{host_l}'"));
+    }
+    Ok(safe)
+}
+
+fn canonicalize_or_nearest_parent(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut norm = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    let mut cur = norm.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    if cur.exists() {
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+    }
+    norm
 }
 
 fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::result::Result<PathBuf, String> {
@@ -317,19 +417,21 @@ fn resolve_workspace_file(workspace: &Path, raw: &str, is_owner: bool) -> std::r
         workspace.join(trimmed)
     };
     let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    // Ensure parent exists for new screenshot outputs, and check confinement for non-owners
-    if let Some(parent) = candidate.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        if let Ok(p_canon) = std::fs::canonicalize(parent) {
-            if !is_owner && !p_canon.starts_with(&ws_canon) {
-                return Err(format!(
-                    "Path '{}' is outside workspace confinement",
-                    candidate.display()
-                ));
-            }
-        }
+    let resolved = canonicalize_or_nearest_parent(&candidate);
+    if is_forbidden_path(&resolved.to_string_lossy()) {
+        return Err("Access to protected credential path is forbidden".to_string());
     }
-    Ok(candidate)
+    if !is_owner && !resolved.starts_with(&ws_canon) {
+        return Err(format!(
+            "Path '{}' is outside workspace confinement",
+            candidate.display()
+        ));
+    }
+    // Create parent directory ONLY after verifying workspace confinement
+    if let Some(parent) = resolved.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Ok(resolved)
 }
 
 async fn run_cmd_bounded(
@@ -339,6 +441,7 @@ async fn run_cmd_bounded(
     timeout_secs: u64,
 ) -> std::result::Result<Vec<u8>, String> {
     let mut cmd = Command::new(bin);
+    agy_ext::exec_backend::scrub_command_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -419,7 +522,7 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let fmt = match args
                 .get("format")
                 .and_then(Value::as_str)
@@ -460,7 +563,7 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let out_raw = args
                 .get("output_path")
                 .and_then(Value::as_str)
@@ -488,7 +591,7 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url(raw_url, principal.is_owner)?;
+            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let mut cmd_args = vec!["--session".to_string(), session];
             if let Some(prof) = args.get("profile").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let p_name = sanitize_ident(prof, "default");
@@ -723,5 +826,15 @@ mod tests {
         assert!(validate_browser_url("http://127.0.0.1:8787/healthz", false).is_err());
         assert!(validate_browser_url("http://192.168.1.1/admin", false).is_err());
         assert!(validate_browser_url("file:///etc/passwd", true).is_err());
+        // H6 regression: IPv4-mapped IPv6, ULA, CGNAT, and symlink escape MUST be blocked
+        assert!(validate_browser_url("http://[::ffff:127.0.0.1]/admin", false).is_err());
+        assert!(validate_browser_url("http://[::ffff:169.254.169.254]/latest", true).is_err());
+        assert!(validate_browser_url("http://[fd00::1]/internal", false).is_err());
+        assert!(validate_browser_url("http://100.64.0.1/cgnat", false).is_err());
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let outside_new = out_dir.path().join("should_not_create").join("shot.png");
+        assert!(resolve_workspace_file(ws.path(), &outside_new.to_string_lossy(), false).is_err());
+        assert!(!out_dir.path().join("should_not_create").exists());
     }
 }
