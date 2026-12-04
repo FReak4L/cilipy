@@ -1151,11 +1151,39 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
     results
 }
 
-async fn atomic_write_unpack(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<(), String> {
+    let mut cur = dest.parent().unwrap_or(dest);
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let canon_ancestor = std::fs::canonicalize(cur)
+        .map_err(|e| format!("failed canonicalizing unpack ancestor {}: {e}", cur.display()))?;
+    if !canon_ancestor.starts_with(canon_root) {
+        return Err(format!(
+            "refusing unpack path '{}' escaping target root via symlinked ancestor",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn atomic_write_unpack(dest: &Path, bytes: &[u8], canon_root: &Path) -> Result<(), String> {
+    check_dest_within_canonical_root(dest, canon_root)?;
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("failed creating parent dir for {}: {e}", dest.display()))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("failed canonicalizing parent dir {}: {e}", parent.display()))?;
+        if !canon_parent.starts_with(canon_root) {
+            return Err(format!(
+                "refusing temp/file write outside target root for {}",
+                dest.display()
+            ));
+        }
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -1185,6 +1213,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
             .await
             .map_err(|e| format!("failed to create target_dir: {e}"))?;
     }
+    let canon_root = std::fs::canonicalize(&opts.target_dir).unwrap_or_else(|_| opts.target_dir.clone());
 
     let mut created = 0usize;
     let mut updated = 0usize;
@@ -1210,7 +1239,19 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let dest = opts.target_dir.join(&rel);
 
-        // Guard against symlink overwrites (including symlinked parent components inside target_dir)
+        // Guard against symlinked parent directories escaping target_dir
+        if let Err(reason) = check_dest_within_canonical_root(&dest, &canon_root) {
+            skipped += 1;
+            files.push(UnpackFileStatus {
+                rel_path: rel_str,
+                action: "skipped".to_string(),
+                bytes: content.len(),
+                reason: Some(reason),
+            });
+            continue;
+        }
+
+        // Guard against symlink overwrites
         if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
             if meta.file_type().is_symlink() {
                 skipped += 1;
@@ -1236,7 +1277,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
                 continue;
             }
             if !opts.dry_run {
-                atomic_write_unpack(&dest, content.as_bytes()).await?;
+                atomic_write_unpack(&dest, content.as_bytes(), &canon_root).await?;
             }
             updated += 1;
             files.push(UnpackFileStatus {
@@ -1247,7 +1288,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
             });
         } else {
             if !opts.dry_run {
-                atomic_write_unpack(&dest, content.as_bytes()).await?;
+                atomic_write_unpack(&dest, content.as_bytes(), &canon_root).await?;
             }
             created += 1;
             files.push(UnpackFileStatus {
@@ -1707,6 +1748,25 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
         assert!(res3.checks[0].output.contains("CommandGuard blocked"));
         let outside_snip = extract_error_snippets(dir.path(), "/etc/passwd:1: error: boom", 3);
         assert!(outside_snip.is_empty());
+
+        // Thread 3 regression guard: symlinked ancestor inside target_dir must NOT allow unpack escape
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            let link_dir = dir.path().join("pkg");
+            std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+            let escape_md = "### `pkg/nested/escape.txt`\n```text\nPWNED\n```\n".to_string();
+            let ures = unpack_from_markdown(&UnpackOptions {
+                target_dir: dir.path().to_path_buf(),
+                markdown: escape_md,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+            assert_eq!(ures.skipped, 1);
+            assert_eq!(ures.created, 0);
+            assert!(!outside.path().join("nested").exists());
+        }
     }
 
     #[tokio::test]

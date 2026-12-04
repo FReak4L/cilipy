@@ -151,6 +151,14 @@ const NON_ROOT_ALLOWED_MCPS: &[&str] = &[
     "graphify",
 ];
 
+/// Returns  when an upstream MCP server/tool pair may be invoked without .
+pub fn is_non_root_allowed_mcp(server_name: &str, tool_name: &str) -> bool {
+    let srv = server_name.trim().to_ascii_lowercase();
+    let tool = tool_name.trim().to_ascii_lowercase();
+    NON_ROOT_ALLOWED_MCPS.contains(&srv.as_str())
+        && !(srv == "skills-catalog" && tool == "install_skill")
+}
+
 /// Boxed future returning `(chat_completions_url, extra_headers)`.
 pub type RequestAuthFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(String, Vec<(String, String)>)>> + Send + 'a>>;
@@ -2116,13 +2124,10 @@ pub(crate) async fn invoke_configured_mcp(
     timeout_secs: f64,
     allow_root: bool,
 ) -> String {
-    if !allow_root && !NON_ROOT_ALLOWED_MCPS.contains(&server_name) {
+    if !allow_root && !is_non_root_allowed_mcp(server_name, tool_name) {
         return format!(
-            "Permission denied: calling MCP server '{server_name}' requires root_access."
+            "Permission denied: calling MCP tool '{server_name}:{tool_name}' requires root_access."
         );
-    }
-    if !allow_root && server_name == "skills-catalog" && tool_name == "install_skill" {
-        return "Permission denied: skills-catalog:install_skill requires root_access.".to_string();
     }
     let srv_opt = match get_mcp_server_raw(mcp_config_path, server_name) {
         Ok(s) => s,
