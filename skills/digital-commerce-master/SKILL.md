@@ -45,7 +45,7 @@ Never read all reference modules upfront. Load **only** the module matching your
 ## 3. Universal 7-Stage Finite-State Machine (All Tiers)
 
 Execute applicable stages strictly in order. **Never skip a mandatory gate.**
-*(Offline / non-live tasks such as outlines, greenfield drafts, or pure design specs skip live-only fetch/apply parts of `S1` and `S6`; all live-target reads/writes MUST pass every gate in `S0–S6`.)*
+*(Offline / non-live tasks such as outlines, greenfield drafts, or pure design specs skip live-target parts of `S1`, catalog-only payload/diff-lock checks in `S5`, and live apply in `S6`—verifying instead via rubric/unit checks. All catalog or live-target reads/writes MUST pass every gate in `S0–S6`.)*
 
 ```text
 [S0: ROUTE & TIER] -> [S1: DISCOVER & VERIFY LIVE] -> [S2: VOICE & DRAFT]
