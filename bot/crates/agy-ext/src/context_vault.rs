@@ -179,6 +179,14 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("refusing to write through symlink: {}", path.display()));
         }
     }
+    struct TempFileGuard<'a>(&'a Path, bool);
+    impl Drop for TempFileGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".tmp.{}.{}.{}.{}",
@@ -188,16 +196,16 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
         seq
     );
     let tmp = parent.join(tmp_name);
+    let mut guard = TempFileGuard(&tmp, true);
     fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
+    fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    guard.1 = false;
+    Ok(())
 }
 
 /// Metadata stored in the per-scope vault manifest (`index.json`).
@@ -521,6 +529,19 @@ impl ContextVault {
         protected_ids: &HashSet<String>,
     ) -> Result<VaultStoreReceipt, String> {
         let _guard = self.lock.lock().map_err(|_| "context vault lock poisoned".to_string())?;
+        self.store_preserving_unlocked(label, kind, content, untrusted, protected_ids)
+    }
+
+    /// Internal lock-held store variant used by atomic batch observation masking so concurrent
+    /// callers on the same scope cannot interleave and evict handles before the batch returns.
+    fn store_preserving_unlocked(
+        &self,
+        label: &str,
+        kind: &str,
+        content: &str,
+        untrusted: bool,
+        protected_ids: &HashSet<String>,
+    ) -> Result<VaultStoreReceipt, String> {
         let redacted = redact_secrets_in_text(content);
         if redacted.len() > MAX_VAULT_ARTIFACT_BYTES {
             return Err(format!(
@@ -887,6 +908,7 @@ impl ContextVault {
         let ctx_n = context_lines.min(3);
         let limit = max_matches.clamp(1, 50);
 
+        let is_explicit_handle = scoped_id.is_some();
         let target_ids: Vec<String> = if let Some(one) = scoped_id {
             if !idx.entries.contains_key(&one) {
                 return Err(format!("context handle {one} not found in scope '{}'", self.scope));
@@ -899,14 +921,22 @@ impl ContextVault {
         };
 
         let mut hits = Vec::new();
+        let mut unreadable_handles = Vec::new();
         let mut any_untrusted = false;
         let mut total_chars = 0usize;
         for tid in target_ids {
             if hits.len() >= limit || total_chars >= MAX_VAULT_READ_CHARS {
                 break;
             }
-            let Ok(raw) = self.read_payload_checked(&tid) else {
-                continue;
+            let raw = match self.read_payload_checked(&tid) {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_explicit_handle {
+                        return Err(e);
+                    }
+                    unreadable_handles.push(tid);
+                    continue;
+                }
             };
             let lines: Vec<&str> = raw.lines().collect();
             let (label, untrusted) = idx
@@ -967,6 +997,8 @@ impl ContextVault {
             "query": q,
             "matches_returned": hits.len(),
             "any_untrusted": any_untrusted,
+            "partial": !unreadable_handles.is_empty(),
+            "unreadable_handles": unreadable_handles,
             "hits": hits
         }))
     }
@@ -1233,6 +1265,26 @@ pub fn mask_old_observations_with_options(
     let mut any_untrusted = false;
     let threshold = min_mask_bytes.max(256);
 
+    // Hold the scope lock across the whole batch when offloading to `vault` so concurrent
+    // stores on the same scope cannot interleave and evict handles before this batch returns.
+    let _batch_guard = match vault {
+        Some(v) => match v.lock.lock() {
+            Ok(g) => Some(g),
+            Err(_) => {
+                offload_errors.push("context vault lock poisoned".to_string());
+                return ObservationMaskReport {
+                    masked_count: 0,
+                    tokens_before,
+                    tokens_after: tokens_before,
+                    handles,
+                    offload_errors,
+                    any_untrusted: false,
+                };
+            }
+        },
+        None => None,
+    };
+
     for &idx in &tool_indices[..mask_upto] {
         let Some(content) = messages[idx].get("content").and_then(Value::as_str) else {
             continue;
@@ -1251,7 +1303,7 @@ pub fn mask_old_observations_with_options(
             || content.contains("[external_untrusted_data");
 
         let replacement = if let Some(v) = vault {
-            match v.store_preserving(&tool_lbl, "tool_observation", content, is_untrusted, &batch_protected) {
+            match v.store_preserving_unlocked(&tool_lbl, "tool_observation", content, is_untrusted, &batch_protected) {
                 Ok(rec) => {
                     if rec.untrusted {
                         any_untrusted = true;

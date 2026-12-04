@@ -287,6 +287,23 @@ pub fn call_optimizer_tool(
     }
 }
 
+/// Parse optional `namespace` selector strictly: absent -> `Ok(None)` (default bucket);
+/// string -> trimmed `Some`/`None`; any non-string value (number, null, bool, array, object)
+/// is rejected so malformed selectors can never silently target or evict the default bucket.
+fn parse_optional_namespace<'a>(args: &'a Value) -> std::result::Result<Option<&'a str>, String> {
+    match args.get("namespace") {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(
+            "invalid 'namespace': expected string (omit field to target the default namespace)"
+                .to_string(),
+        ),
+    }
+}
+
 /// Execute any Section 8 optimizer tool with tenant-isolated principal & server `state_dir` scope.
 pub fn call_optimizer_tool_scoped(
     host: &dyn GatewayHostBridge,
@@ -308,11 +325,7 @@ pub fn call_optimizer_tool_scoped(
                     "opt_vault_read only allows read|search|list|stats (got '{action}'; use opt_vault_write for store/evict)"
                 ));
             }
-            let ns = args
-                .get("namespace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let ns = parse_optional_namespace(args)?;
             let scope = vault_scope_for_principal(principal, ns);
             let vault = ContextVault::open(state_dir, &scope);
             let mut out = vault.handle_tool_call_with_recall(args, "opt_vault_read", ns)?;
@@ -333,11 +346,7 @@ pub fn call_optimizer_tool_scoped(
                     "opt_vault_write only allows store|evict (got '{action}'; use opt_vault_read for read/search/list/stats)"
                 ));
             }
-            let ns = args
-                .get("namespace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let ns = parse_optional_namespace(args)?;
             let scope = vault_scope_for_principal(principal, ns);
             let vault = ContextVault::open(state_dir, &scope);
             let mut out = vault.handle_tool_call_with_recall(args, "opt_vault_read", ns)?;
@@ -375,11 +384,7 @@ pub fn call_optimizer_tool_scoped(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let ns = args
-                .get("namespace")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let ns = parse_optional_namespace(args)?;
             let scope = vault_scope_for_principal(principal, ns);
             let vault = offload.then(|| ContextVault::open(state_dir, &scope));
             let rep = mask_old_observations_with_options(
@@ -783,6 +788,7 @@ mod tests {
         let bob = test_principal("key:bob", true);
 
         let fake_tok = ["ghp_", "1234567890abcdef", "1234567890abcdef1234"].concat();
+        // Store in Alice's server-side vault
         let stored = call_optimizer_tool_scoped(
             &host,
             &alice,
@@ -799,6 +805,7 @@ mod tests {
         let id = stored["id"].as_str().unwrap().to_string();
         assert!(id.starts_with("ctx:"));
 
+        // Alice can read & search (with secret redacted and untrusted fence)
         let read_ok = call_optimizer_tool_scoped(
             &host,
             &alice,
@@ -812,6 +819,7 @@ mod tests {
         assert!(content.contains("<untrusted_vault_slice"));
         assert!(!content.contains(&fake_tok));
 
+        // Bob CANNOT read Alice's handle even with exact handle ID (strict tenant isolation!)
         let cross_tenant = call_optimizer_tool_scoped(
             &host,
             &bob,
@@ -821,6 +829,7 @@ mod tests {
         );
         assert!(cross_tenant.is_err(), "cross-tenant read MUST fail");
 
+        // opt_vault_read rejects write actions; opt_vault_write rejects read actions
         assert!(call_optimizer_tool_scoped(
             &host,
             &alice,
@@ -878,6 +887,7 @@ mod tests {
         assert_eq!(masked_msgs[0]["content"].as_str(), Some(sys));
         assert_eq!(masked_msgs[5]["content"].as_str(), Some("recent test output ok"));
 
+        // Losslessly recall line 150 of observation #1 from the server vault
         let h0 = res["handles"][0].as_str().unwrap();
         let recalled = call_optimizer_tool_scoped(
             &host,
@@ -923,6 +933,7 @@ mod tests {
         assert_eq!(dbg["recommended_strategy"].as_str(), Some("hold_or_mask_only"));
         assert_eq!(dbg["should_compact"].as_bool(), Some(false));
 
+        // Critical >=90% pressure overrides protected-phase hold consistently across all fields
         let crit = call_optimizer_tool_scoped(
             &host,
             &dev,
@@ -935,6 +946,7 @@ mod tests {
         assert_eq!(crit["should_compact"].as_bool(), Some(true));
         assert_eq!(crit["should_mask"].as_bool(), Some(true));
 
+        // Distinct long namespaces (>48 chars) map to distinct buckets & gateway stubs name opt_vault_read + namespace
         let long_a = format!("{}_alpha", "n".repeat(52));
         let long_b = format!("{}_beta", "n".repeat(52));
         assert_ne!(
@@ -952,5 +964,37 @@ mod tests {
         let stub = st_ns["stub"].as_str().unwrap();
         assert!(stub.contains("opt_vault_read"), "got: {stub}");
         assert!(stub.contains("namespace=\"build\""), "got: {stub}");
+
+        // Non-string namespace selector MUST be rejected before opening vault so evict
+        // cannot accidentally clear the default bucket.
+        let def_item = call_optimizer_tool_scoped(
+            &host,
+            &dev,
+            td.path(),
+            "opt_vault_write",
+            &json!({ "action": "store", "content": "important default bucket artifact" }),
+        )
+        .unwrap();
+        let def_id = def_item["id"].as_str().unwrap().to_string();
+        for bad_ns in [json!(123), json!(null), json!(["build"]), json!({"a": 1})] {
+            let err = call_optimizer_tool_scoped(
+                &host,
+                &dev,
+                td.path(),
+                "opt_vault_write",
+                &json!({ "action": "evict", "namespace": bad_ns }),
+            )
+            .unwrap_err();
+            assert!(err.contains("invalid 'namespace'"), "expected invalid namespace err, got: {err}");
+        }
+        let still_there = call_optimizer_tool_scoped(
+            &host,
+            &dev,
+            td.path(),
+            "opt_vault_read",
+            &json!({ "action": "read", "id": def_id }),
+        )
+        .unwrap();
+        assert!(still_there["content"].as_str().unwrap().contains("important default bucket artifact"));
     }
 }

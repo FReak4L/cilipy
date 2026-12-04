@@ -312,6 +312,7 @@ tokio::task_local! {
 pub struct ToolObsMeta {
     pub untrusted: bool,
     pub early_vault_id: Option<String>,
+    pub lossy_truncated: bool,
 }
 
 fn is_untrusted_tool_name(name: &str) -> bool {
@@ -389,6 +390,71 @@ impl TurnRuntimeState {
         out
     }
 
+    /// Async variant of [`Self::compact_output`] that moves blocking server-side `ContextVault`
+    /// filesystem I/O onto Tokio's blocking pool so async turn workers never stall on scope locks.
+    pub async fn compact_output_async(
+        &self,
+        s: String,
+        max_bytes: usize,
+        label: &str,
+        untrusted: bool,
+    ) -> String {
+        let effective_untrusted = untrusted
+            || s.contains("<untrusted_")
+            || s.contains("[external_untrusted_data");
+        if effective_untrusted {
+            self.mark_tainted();
+        }
+        let obs_id_opt = CURRENT_OBS_ID.try_with(|id| *id).ok();
+        let (out, receipt_id) = if s.len() > max_bytes && self.context_vault.is_some() {
+            let vault_clone = self.context_vault.clone();
+            let lbl = label.to_string();
+            let s_fallback = s.clone();
+            match tokio::task::spawn_blocking(move || {
+                compact_tool_output_with_vault_receipt(
+                    &s,
+                    max_bytes,
+                    &lbl,
+                    effective_untrusted,
+                    vault_clone.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => compact_tool_output_with_vault_receipt(
+                    &s_fallback,
+                    max_bytes,
+                    label,
+                    effective_untrusted,
+                    None,
+                ),
+            }
+        } else {
+            compact_tool_output_with_vault_receipt(
+                &s,
+                max_bytes,
+                label,
+                effective_untrusted,
+                None,
+            )
+        };
+        if let Some(obs_id) = obs_id_opt {
+            if receipt_id.is_some() || effective_untrusted {
+                if let Ok(mut map) = self.obs_meta.lock() {
+                    let entry = map.entry(obs_id).or_default();
+                    if let Some(id) = receipt_id {
+                        entry.early_vault_id = Some(id);
+                    }
+                    if effective_untrusted {
+                        entry.untrusted = true;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn record_tool_obs_provenance(&self, obs_id: u64, untrusted: bool) {
         if untrusted {
             self.mark_tainted();
@@ -408,6 +474,19 @@ impl TurnRuntimeState {
         if let Ok(mut map) = self.obs_meta.lock() {
             let entry = map.entry(obs_id).or_default();
             entry.early_vault_id = Some(vault_id);
+            if untrusted {
+                entry.untrusted = true;
+            }
+        }
+    }
+
+    pub fn record_obs_lossy_truncated(&self, obs_id: u64, untrusted: bool) {
+        if untrusted {
+            self.mark_tainted();
+        }
+        if let Ok(mut map) = self.obs_meta.lock() {
+            let entry = map.entry(obs_id).or_default();
+            entry.lossy_truncated = true;
             if untrusted {
                 entry.untrusted = true;
             }
@@ -1051,6 +1130,31 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
     obs_meta: &mut HashMap<u64, ToolObsMeta>,
     next_obs_id: &mut u64,
 ) -> usize {
+    compact_in_turn_messages_with_vault_and_meta_mode(
+        messages,
+        budget_bytes,
+        vault,
+        obs_meta,
+        next_obs_id,
+        true,
+    )
+}
+
+/// Core compaction implementation with explicit `emergency_overflow` gate:
+/// - `false` (normal turn compaction): masks aged observations & oversized tool outputs only,
+///   preserves all live vault handles referenced in structured message metadata, leaves
+///   observations intact if vault quota is reached, and NEVER shortens the current user prompt.
+/// - `true` (HTTP 413 / context-overflow recovery): additionally trims oversized `user` payloads
+///   while recording `_agy_truncated` / `lossy_truncated` whenever a vault offload fails so
+///   subsequent retries can never mislabel an excerpt as the full artifact.
+pub fn compact_in_turn_messages_with_vault_and_meta_mode(
+    messages: &mut [Value],
+    budget_bytes: usize,
+    vault: Option<&ContextVault>,
+    obs_meta: &mut HashMap<u64, ToolObsMeta>,
+    next_obs_id: &mut u64,
+    emergency_overflow: bool,
+) -> usize {
     let total: usize = messages.iter().map(|m| m.to_string().len()).sum();
     if total <= budget_bytes {
         return 0;
@@ -1064,7 +1168,19 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
 
     let mut compacted = 0usize;
     let mut current_total = total;
+    // Seed `protected_ids` with EVERY live handle still referenced by structured message metadata
+    // across earlier passes so a new offload can never evict an artifact the model was told to recall.
     let mut protected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in messages.iter() {
+        if let Some(vid) = m.get("_agy_vault_id").and_then(Value::as_str) {
+            protected_ids.insert(vid.to_string());
+        }
+        if let Some(oid) = m.get("_agy_obs_id").and_then(Value::as_u64) {
+            if let Some(vid) = obs_meta.get(&oid).and_then(|e| e.early_vault_id.as_ref()) {
+                protected_ids.insert(vid.clone());
+            }
+        }
+    }
     let low_watermark = if vault.is_some() {
         (budget_bytes * 55) / 100
     } else {
@@ -1083,7 +1199,20 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
             if content.len() <= 1000 || content.starts_with("[masked -> ctx:") {
                 continue;
             }
+            let already_lossy = messages[idx]
+                .get("_agy_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || messages[idx]
+                    .get("_agy_obs_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|oid| obs_meta.get(&oid))
+                    .is_some_and(|m| m.lossy_truncated);
+            if already_lossy && vault.is_some() {
+                continue; // never vault-label a previously truncated excerpt as lossless
+            }
             let orig_len = content.len();
+            let mut stored_handle: Option<String> = None;
             let replacement = if let Some(v) = vault {
                 let tool_lbl = messages[idx]
                     .get("name")
@@ -1109,6 +1238,7 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
                         continue;
                     };
                     protected_ids.insert(meta.id.clone());
+                    stored_handle = Some(meta.id.clone());
                     let rec = ContextVault::receipt_from_meta(&meta);
                     ContextVault::format_masked_stub(&rec, &tool_lbl)
                 } else {
@@ -1121,6 +1251,7 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
                     ) {
                         Ok(rec) => {
                             protected_ids.insert(rec.id.clone());
+                            stored_handle = Some(rec.id.clone());
                             ContextVault::format_masked_stub(&rec, &tool_lbl)
                         }
                         Err(_) => continue,
@@ -1139,12 +1270,27 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
             };
             let saved = orig_len.saturating_sub(replacement.len());
             messages[idx]["content"] = Value::String(replacement);
+            if let Some(hid) = stored_handle {
+                if let Some(obj) = messages[idx].as_object_mut() {
+                    obj.insert("_agy_vault_id".to_string(), Value::String(hid));
+                }
+            }
             current_total = current_total.saturating_sub(saved);
             compacted += 1;
         }
     }
 
-    for target_role in ["tool", "user"] {
+    // Pass 2: trim oversized `tool` payloads, and ONLY in emergency 413 / overflow recovery
+    // (`emergency_overflow == true`) also trim oversized `user` payloads. In normal compaction
+    // (`!emergency_overflow`), the current user prompt is NEVER shortened and a tool observation
+    // whose vault store fails is left intact rather than silently truncated.
+    let target_roles: &[&str] = if emergency_overflow {
+        &["tool", "user"]
+    } else {
+        &["tool"]
+    };
+
+    for &target_role in target_roles {
         if current_total <= budget_bytes {
             break;
         }
@@ -1165,6 +1311,11 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
             let orig_len = content.len();
             let obs_id_opt = messages[idx].get("_agy_obs_id").and_then(Value::as_u64);
             let meta_entry = obs_id_opt.and_then(|oid| obs_meta.get(&oid));
+            let already_lossy = messages[idx]
+                .get("_agy_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || meta_entry.is_some_and(|m| m.lossy_truncated);
             let tool_name = messages[idx].get("name").and_then(Value::as_str).unwrap_or("");
             let untrusted = meta_entry.is_some_and(|m| m.untrusted)
                 || (role == "tool" && is_untrusted_tool_name(tool_name))
@@ -1173,55 +1324,96 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
             let early_id = meta_entry.and_then(|m| m.early_vault_id.clone());
 
             let mut assign_fresh_obs_id: Option<u64> = None;
-            let vault_ptr = match (vault, early_id.as_deref()) {
-                (Some(v), Some(eid)) => {
-                    let resolved = if untrusted {
-                        v.mark_untrusted(eid).ok().flatten()
-                    } else {
-                        v.get_meta(eid).ok().flatten()
-                    };
-                    match resolved {
-                        Some(meta) => {
-                            protected_ids.insert(meta.id.clone());
-                            let rec = ContextVault::receipt_from_meta(&meta);
+            let mut stored_handle: Option<String> = None;
+            let mut mark_lossy = already_lossy;
+            let vault_ptr = if already_lossy {
+                if !emergency_overflow {
+                    continue;
+                }
+                " | original NOT saved to vault (lossy emergency excerpt)".to_string()
+            } else {
+                match (vault, early_id.as_deref()) {
+                    (Some(v), Some(eid)) => {
+                        let resolved = if untrusted {
+                            v.mark_untrusted(eid).ok().flatten()
+                        } else {
+                            v.get_meta(eid).ok().flatten()
+                        };
+                        match resolved {
+                            Some(meta) => {
+                                protected_ids.insert(meta.id.clone());
+                                stored_handle = Some(meta.id.clone());
+                                let rec = ContextVault::receipt_from_meta(&meta);
+                                format!(
+                                    " | full saved on server -> {} (~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
+                                    rec.id, rec.approx_tokens, rec.id
+                                )
+                            }
+                            None => {
+                                if !emergency_overflow {
+                                    continue;
+                                }
+                                mark_lossy = true;
+                                " | original full artifact no longer in vault; keeping shortened excerpt".to_string()
+                            }
+                        }
+                    }
+                    (Some(v), None) => match v.store_preserving(
+                        role,
+                        "overflow_payload",
+                        content,
+                        untrusted,
+                        &protected_ids,
+                    ) {
+                        Ok(rec) => {
+                            protected_ids.insert(rec.id.clone());
+                            stored_handle = Some(rec.id.clone());
+                            let assigned_id = if let Some(oid) = obs_id_opt {
+                                oid
+                            } else {
+                                let fresh = *next_obs_id;
+                                *next_obs_id = next_obs_id.wrapping_add(1).max(1);
+                                assign_fresh_obs_id = Some(fresh);
+                                fresh
+                            };
+                            let ent = obs_meta.entry(assigned_id).or_default();
+                            ent.early_vault_id = Some(rec.id.clone());
+                            if untrusted {
+                                ent.untrusted = true;
+                            }
                             format!(
                                 " | full saved on server -> {} (~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
                                 rec.id, rec.approx_tokens, rec.id
                             )
                         }
-                        None => " | original full artifact no longer in vault; keeping shortened excerpt".to_string(),
+                        Err(_) => {
+                            if !emergency_overflow {
+                                // Normal compaction never silently discards an observation that
+                                // cannot be stored in the vault; keep it intact until 413 recovery.
+                                continue;
+                            }
+                            mark_lossy = true;
+                            let assigned_id = if let Some(oid) = obs_id_opt {
+                                oid
+                            } else {
+                                let fresh = *next_obs_id;
+                                *next_obs_id = next_obs_id.wrapping_add(1).max(1);
+                                assign_fresh_obs_id = Some(fresh);
+                                fresh
+                            };
+                            let ent = obs_meta.entry(assigned_id).or_default();
+                            ent.lossy_truncated = true;
+                            if untrusted {
+                                ent.untrusted = true;
+                            }
+                            " | original NOT saved to vault (lossy emergency excerpt)".to_string()
+                        }
+                    },
+                    (None, _) => {
+                        mark_lossy = true;
+                        String::new()
                     }
                 }
-                (Some(v), None) => match v.store_preserving(
-                    role,
-                    "overflow_payload",
-                    content,
-                    untrusted,
-                    &protected_ids,
-                ) {
-                    Ok(rec) => {
-                        protected_ids.insert(rec.id.clone());
-                        let assigned_id = if let Some(oid) = obs_id_opt {
-                            oid
-                        } else {
-                            let fresh = *next_obs_id;
-                            *next_obs_id = next_obs_id.wrapping_add(1).max(1);
-                            assign_fresh_obs_id = Some(fresh);
-                            fresh
-                        };
-                        let ent = obs_meta.entry(assigned_id).or_default();
-                        ent.early_vault_id = Some(rec.id.clone());
-                        if untrusted {
-                            ent.untrusted = true;
-                        }
-                        format!(
-                            " | full saved on server -> {} (~{}tok; recall: context_vault(action=\"read\"|\"search\", id=\"{}\"))",
-                            rec.id, rec.approx_tokens, rec.id
-                        )
-                    }
-                    Err(_) => String::new(),
-                },
-                (None, _) => String::new(),
             };
             let keep_each = if budget_bytes <= 20_000 { 800 } else { 1_800 };
             let head: String = content.chars().take(keep_each).collect();
@@ -1235,9 +1427,15 @@ pub fn compact_in_turn_messages_with_vault_and_meta(
             );
             let saved = orig_len.saturating_sub(summary.len());
             messages[idx]["content"] = Value::String(summary);
-            if let Some(fresh) = assign_fresh_obs_id {
-                if let Some(obj) = messages[idx].as_object_mut() {
+            if let Some(obj) = messages[idx].as_object_mut() {
+                if let Some(fresh) = assign_fresh_obs_id {
                     obj.insert("_agy_obs_id".to_string(), json!(fresh));
+                }
+                if let Some(hid) = stored_handle {
+                    obj.insert("_agy_vault_id".to_string(), Value::String(hid));
+                }
+                if mark_lossy {
+                    obj.insert("_agy_truncated".to_string(), Value::Bool(true));
                 }
             }
             current_total = current_total.saturating_sub(saved);
@@ -3076,7 +3274,7 @@ pub async fn execute_agent_tool_with_state(
         {
             state.clear_dirty();
         }
-        return state.compact_output(&out, active_tool_output_cap(), "execute_code", state.is_tainted());
+        return state.compact_output_async(out, active_tool_output_cap(), "execute_code", state.is_tainted()).await;
     }
 
     execute_core_agent_tool(name, args, cfg, state).await
@@ -3358,7 +3556,7 @@ async fn execute_core_agent_tool(
             if outcome.exit_code == Some(0) && is_verification_command(&cmd_str) {
                 state.clear_dirty();
             }
-            state.compact_output(&outcome.format_for_agent(), active_tool_output_cap(), "run_command", state.is_tainted())
+            state.compact_output_async(outcome.format_for_agent(), active_tool_output_cap(), "run_command", state.is_tainted()).await
         }
 
         "process_manage" => {
@@ -3528,7 +3726,7 @@ async fn execute_core_agent_tool(
             let sections = futures_util::future::join_all(futs).await;
             let joined = sections.join("\n\n");
             let cap = active_tool_output_cap().clamp(24 * 1024, 48 * 1024);
-            state.compact_output(&redact_secrets_in_text(&joined), cap, "batch_read", false)
+            state.compact_output_async(redact_secrets_in_text(&joined), cap, "batch_read", false).await
         }
 
         "multi_edit" => {
@@ -5109,9 +5307,9 @@ async fn execute_core_agent_tool(
                 Ok(res) => {
                     if res.passed {
                         state.clear_dirty();
-                        format!("[status: ok] all verification checks passed\n{}", state.compact_output(&res.errors_md, active_tool_output_cap(), "verify_project", false))
+                        format!("[status: ok] all verification checks passed\n{}", state.compact_output_async(res.errors_md, active_tool_output_cap(), "verify_project", false).await)
                     } else {
-                        format!("[status: error] verification failed | next: fix errors in errors.md and re-run verify_project\n{}", state.compact_output(&res.errors_md, active_tool_output_cap(), "verify_project", false))
+                        format!("[status: error] verification failed | next: fix errors in errors.md and re-run verify_project\n{}", state.compact_output_async(res.errors_md, active_tool_output_cap(), "verify_project", false).await)
                     }
                 }
                 Err(e) => format!("[status: error] verifying project: {e}"),
@@ -8831,25 +9029,44 @@ pub async fn run_openai_agent_turn(
         }
 
         // Lossless ContextVault Observation Masking + OpenHands Context Condenser:
-        let mut obs_meta_snap = turn_state.snapshot_obs_meta();
-        let (comp_budget, comp_vault) = if cfg.agent_mode {
-            (
-                MAX_IN_TURN_CONTEXT_BYTES,
-                turn_state.context_vault().map(|v| v.as_ref()),
-            )
+        let obs_meta_snap = turn_state.snapshot_obs_meta();
+        let (comp_budget, comp_vault_arc) = if cfg.agent_mode {
+            (MAX_IN_TURN_CONTEXT_BYTES, turn_state.context_vault().cloned())
         } else {
             (MAX_CHAT_CONTEXT_BYTES, None)
         };
-        let compacted = compact_in_turn_messages_with_vault_and_meta(
-            &mut messages,
-            comp_budget,
-            comp_vault,
-            &mut obs_meta_snap,
-            &mut next_obs_id,
-        );
-        for (oid, meta) in obs_meta_snap {
+        let moved_msgs = std::mem::take(&mut messages);
+        let obs_next_in = next_obs_id;
+        let (compacted, returned_msgs, updated_meta, obs_next_out, vault_stats_opt) =
+            tokio::task::spawn_blocking(move || {
+                let mut local_msgs = moved_msgs;
+                let mut local_meta = obs_meta_snap;
+                let mut local_next = obs_next_in;
+                let n = compact_in_turn_messages_with_vault_and_meta_mode(
+                    &mut local_msgs,
+                    comp_budget,
+                    comp_vault_arc.as_deref(),
+                    &mut local_meta,
+                    &mut local_next,
+                    false,
+                );
+                let stats_opt = if n > 0 {
+                    comp_vault_arc.as_deref().and_then(|v| v.stats().ok())
+                } else {
+                    None
+                };
+                (n, local_msgs, local_meta, local_next, stats_opt)
+            })
+            .await
+            .unwrap_or_else(|_| (0, Vec::new(), HashMap::new(), obs_next_in, None));
+        messages = returned_msgs;
+        next_obs_id = obs_next_out;
+        for (oid, meta) in updated_meta {
             if let Some(vid) = meta.early_vault_id {
                 turn_state.record_obs_early_vault_id(oid, vid, meta.untrusted);
+            }
+            if meta.lossy_truncated {
+                turn_state.record_obs_lossy_truncated(oid, meta.untrusted);
             }
         }
         if compacted > 0 {
@@ -8862,19 +9079,17 @@ pub async fn run_openai_agent_turn(
             if let Some(plan_summary) = turn_state.task_tracker().compact_summary() {
                 state_lines.push(plan_summary);
             }
-            if let Some(v) = turn_state.context_vault() {
-                if let Ok(st) = v.stats() {
-                    if st.active_items > 0 {
-                        let resid_tok: usize = messages
-                            .iter()
-                            .filter_map(|m| m.get("content").and_then(Value::as_str))
-                            .map(estimate_tokens_fast)
-                            .sum();
-                        state_lines.push(format!(
-                            "Server ContextVault: {} items (~{}tok stored on server, ~{}tok resident in prompt) — recall any ctx:<id> via context_vault(action='read'|'search')",
-                            st.active_items, st.active_tokens, resid_tok
-                        ));
-                    }
+            if let Some(st) = vault_stats_opt {
+                if st.active_items > 0 {
+                    let resid_tok: usize = messages
+                        .iter()
+                        .filter_map(|m| m.get("content").and_then(Value::as_str))
+                        .map(estimate_tokens_fast)
+                        .sum();
+                    state_lines.push(format!(
+                        "Server ContextVault: {} items (~{}tok stored on server, ~{}tok resident in prompt) — recall any ctx:<id> via context_vault(action='read'|'search')",
+                        st.active_items, st.active_tokens, resid_tok
+                    ));
                 }
             }
             if !state_lines.is_empty() {
@@ -8928,6 +9143,8 @@ pub async fn run_openai_agent_turn(
             for m in &mut wire_msgs {
                 if let Some(obj) = m.as_object_mut() {
                     obj.remove("_agy_obs_id");
+                    obj.remove("_agy_vault_id");
+                    obj.remove("_agy_truncated");
                 }
             }
             if let Some(ref hud) = hud_suffix {
@@ -9014,21 +9231,38 @@ pub async fn run_openai_agent_turn(
                     }
                     comp_retries += 1;
                     let target_budget = if comp_retries == 1 { 48_000 } else { 16_000 };
-                    let mut obs_meta_snap = turn_state.snapshot_obs_meta();
-                    let retry_vault = cfg
+                    let obs_meta_snap = turn_state.snapshot_obs_meta();
+                    let retry_vault_arc = cfg
                         .agent_mode
-                        .then(|| turn_state.context_vault().map(|v| v.as_ref()))
+                        .then(|| turn_state.context_vault().cloned())
                         .flatten();
-                    compact_in_turn_messages_with_vault_and_meta(
-                        &mut messages,
-                        target_budget,
-                        retry_vault,
-                        &mut obs_meta_snap,
-                        &mut next_obs_id,
-                    );
-                    for (oid, meta) in obs_meta_snap {
+                    let moved_msgs = std::mem::take(&mut messages);
+                    let obs_next_in = next_obs_id;
+                    let (returned_msgs, updated_meta, obs_next_out) =
+                        tokio::task::spawn_blocking(move || {
+                            let mut local_msgs = moved_msgs;
+                            let mut local_meta = obs_meta_snap;
+                            let mut local_next = obs_next_in;
+                            compact_in_turn_messages_with_vault_and_meta_mode(
+                                &mut local_msgs,
+                                target_budget,
+                                retry_vault_arc.as_deref(),
+                                &mut local_meta,
+                                &mut local_next,
+                                true,
+                            );
+                            (local_msgs, local_meta, local_next)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (Vec::new(), HashMap::new(), obs_next_in));
+                    messages = returned_msgs;
+                    next_obs_id = obs_next_out;
+                    for (oid, meta) in updated_meta {
                         if let Some(vid) = meta.early_vault_id {
                             turn_state.record_obs_early_vault_id(oid, vid, meta.untrusted);
+                        }
+                        if meta.lossy_truncated {
+                            turn_state.record_obs_lossy_truncated(oid, meta.untrusted);
                         }
                     }
                     payload = build_payload(&active_model, active_max_tokens, &messages);
@@ -11639,5 +11873,33 @@ Put any file you want delivered to the user in: {}/",
         let state3 = TurnRuntimeState::new();
         state3.record_tool_obs_provenance(7, true);
         assert!(state3.is_tainted(), "record_tool_obs_provenance(true) MUST taint turn state");
+
+        // Normal compaction leaves current user prompt intact; emergency overflow shortens it
+        let mut user_msgs = vec![
+            json!({ "role": "system", "content": sys_prompt }),
+            json!({ "role": "user", "content": "U".repeat(30_000) }),
+        ];
+        let mut meta_map = HashMap::new();
+        let mut next_id = 10u64;
+        let normal_n = compact_in_turn_messages_with_vault_and_meta_mode(
+            &mut user_msgs,
+            20_000,
+            Some(&vault),
+            &mut meta_map,
+            &mut next_id,
+            false,
+        );
+        assert_eq!(normal_n, 0, "normal compaction must leave current user prompt intact");
+        assert_eq!(user_msgs[1]["content"].as_str().unwrap().len(), 30_000);
+        let emerg_n = compact_in_turn_messages_with_vault_and_meta_mode(
+            &mut user_msgs,
+            20_000,
+            Some(&vault),
+            &mut meta_map,
+            &mut next_id,
+            true,
+        );
+        assert_eq!(emerg_n, 1);
+        assert!(user_msgs[1]["_agy_vault_id"].as_str().is_some());
     }
 }
