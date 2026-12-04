@@ -589,17 +589,29 @@ fn write_confined_file_no_follow(
         libc::openat(
             parent_fd.as_raw_fd(),
             c_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
             0o644,
         )
     };
     if raw_file < 0 {
         return Err(format!(
-            "Refused confined file write (symlink blocked): {}",
+            "Refused confined file write (symlink/non-regular blocked): {}",
             std::io::Error::last_os_error()
         ));
     }
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_file) });
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect destination file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Refused confined file write: destination is not a regular file".to_string());
+    }
+    file.set_len(0)
+        .map_err(|e| format!("Failed to truncate destination file: {e}"))?;
     file.write_all(bytes)
         .map_err(|e| format!("Failed to save screenshot: {e}"))
 }
@@ -935,26 +947,34 @@ pub async fn call_browser_tool(
                     "output": String::from_utf8_lossy(&out).trim()
                 }))
             } else {
-                // Capture to a private temporary file, then copy via fd-anchored O_NOFOLLOW
-                // so the external browser binary can never follow a workspace symlink/TOCTOU swap.
-                let tmp_dir = state_dir.join("browser_tmp");
-                std::fs::create_dir_all(&tmp_dir)
+                // Capture to a private per-request staging directory guarded by an RAII Drop
+                // cleaner (survives cancellation), then commit via fd-anchored O_NOFOLLOW.
+                struct StageDirGuard(PathBuf);
+                impl Drop for StageDirGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let stage_dir = state_dir
+                    .join("browser_tmp")
+                    .join(format!("shot-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&stage_dir)
                     .map_err(|e| format!("Failed to prepare browser_tmp dir: {e}"))?;
-                let tmp_file = tmp_dir.join(format!("shot-{}.png", uuid::Uuid::new_v4()));
-                cmd_args.push(tmp_file.to_string_lossy().into_owned());
-                let run_res = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await;
-                let png_bytes = match &run_res {
-                    Ok(_) => std::fs::read(&tmp_file)
-                        .map_err(|e| format!("Failed to read temporary screenshot: {e}")),
-                    Err(e) => Err(e.clone()),
-                };
-                let _ = std::fs::remove_file(&tmp_file);
-                let out = run_res?;
-                let bytes = png_bytes?;
+                let _stage_guard = StageDirGuard(stage_dir.clone());
+                let tmp_file = stage_dir.join("shot.png");
+                let tmp_file_str = tmp_file.display().to_string();
+                cmd_args.push(tmp_file_str.clone());
+                let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 30).await?;
+                let bytes = std::fs::read(&tmp_file)
+                    .map_err(|e| format!("Failed to read temporary screenshot: {e}"))?;
                 write_confined_file_no_follow(workspace, &out_path, &bytes)?;
+                let out_str = out_path.display().to_string();
+                let cleaned_out = String::from_utf8_lossy(&out)
+                    .trim()
+                    .replace(&tmp_file_str, &out_str);
                 Ok(json!({
-                    "saved_path": out_path.display().to_string(),
-                    "output": String::from_utf8_lossy(&out).trim()
+                    "saved_path": out_str,
+                    "output": cleaned_out
                 }))
             }
         }
@@ -1082,12 +1102,20 @@ mod tests {
             std::os::unix::fs::symlink(&outside_target, &dangling).unwrap();
             assert!(resolve_workspace_file(ws.path(), "dangling.png", false).is_err());
 
-            // Confined no-follow write succeeds inside workspace and refuses symlink parent/target
+            // Confined no-follow write succeeds inside workspace (including overwrite) and refuses symlinks & FIFOs
             let safe_nested = resolve_workspace_file(ws.path(), "sub/ok.png", false).unwrap();
-            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNGDATA").unwrap();
-            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNGDATA");
+            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNGDATA_LONG").unwrap();
+            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNGDATA_LONG");
+            write_confined_file_no_follow(ws.path(), &safe_nested, b"PNG2").unwrap();
+            assert_eq!(std::fs::read(&safe_nested).unwrap(), b"PNG2");
             assert!(write_confined_file_no_follow(ws.path(), &ws_canon.join("dangling.png"), b"BAD").is_err());
             assert!(!outside_target.exists());
+
+            // Non-regular FIFO destination must fail immediately without blocking
+            let fifo_path = ws_canon.join("pipe.png");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(write_confined_file_no_follow(ws.path(), &fifo_path, b"NO_BLOCK").is_err());
         }
     }
 }

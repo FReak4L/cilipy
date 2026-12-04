@@ -472,11 +472,19 @@ async def _curl_get(
     resolve_entries: list[str] | None = None,
 ) -> _BoundedHttpResponse:
     """GET via BoringSSL curl_cffi with DNS-pinned CURLOPT_RESOLVE, domain-scoped cookies, hop-by-hop SSRF validation, total deadline, and H2->H1 fallback."""
+    deadline = asyncio.get_running_loop().time() + float(timeout)
     if resolve_entries is None:
-        current_url, current_resolve = await validate_public_url_resolved(url)
+        init_rem = deadline - asyncio.get_running_loop().time()
+        if init_rem <= 0:
+            raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {url}")
+        try:
+            current_url, current_resolve = await asyncio.wait_for(
+                validate_public_url_resolved(url), timeout=init_rem
+            )
+        except asyncio.TimeoutError as exc:
+            raise FetchError(f"DNS validation timed out after {timeout:.1f}s for {url}") from exc
     else:
         current_url, current_resolve = url, list(resolve_entries)
-    deadline = asyncio.get_running_loop().time() + float(timeout)
     cookie_jar = Cookies()
     for _ in range(max_redirects + 1):
         rem_time = deadline - asyncio.get_running_loop().time()
@@ -527,7 +535,17 @@ async def _curl_get(
 
         if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
             next_url = urljoin(current_url, hdrs["location"].strip())
-            current_url, current_resolve = await validate_public_url_resolved(next_url)
+            dns_rem = deadline - asyncio.get_running_loop().time()
+            if dns_rem <= 0:
+                raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {next_url}")
+            try:
+                current_url, current_resolve = await asyncio.wait_for(
+                    validate_public_url_resolved(next_url), timeout=dns_rem
+                )
+            except asyncio.TimeoutError as exc:
+                raise FetchError(
+                    f"Redirect DNS validation timed out after {timeout:.1f}s for {next_url}"
+                ) from exc
             continue
 
         return _BoundedHttpResponse(
