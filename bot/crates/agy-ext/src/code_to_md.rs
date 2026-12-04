@@ -1623,6 +1623,12 @@ fn atomic_write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("failed restoring mode on {}: {e}", tmp_path.display()))?;
+        }
         file.write_all(bytes)
             .map_err(|e| format!("failed writing temp file {}: {e}", tmp_path.display()))?;
     }
