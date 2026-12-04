@@ -67,7 +67,72 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
 
         with patch("mcp_server.fetcher.AsyncSession", return_value=_FakeSession()):
             with self.assertRaises(FetchError):
-                asyncio.run(_curl_get("https://example.com/start", timeout=5.0))
+                asyncio.run(
+                    _curl_get(
+                        "https://example.com/start",
+                        timeout=5.0,
+                        resolve_entries=["example.com:443:93.184.216.34"],
+                    )
+                )
+
+    def test_curl_get_pins_validated_dns_on_initial_and_redirect_hops(self) -> None:
+        from mcp_server.fetcher import CurlOpt, _curl_get
+
+        seen_session_kwargs: list[dict[str, Any]] = []
+
+        class _Hop1Resp:
+            status_code = 302
+            headers = {"Location": "https://hop2.example/final"}
+            url = "https://hop1.example/start"
+
+            async def aclose(self) -> None:
+                return None
+
+        class _Hop2Resp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://hop2.example/final"
+
+            async def aiter_content(self):
+                yield b"PINNED_OK"
+
+        def _fake_session_ctor(**kwargs):
+            seen_session_kwargs.append(kwargs)
+            hop = len(seen_session_kwargs)
+
+            class _Sess:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return None
+
+                async def get(self, url, **gkwargs):
+                    return _Hop1Resp() if hop == 1 else _Hop2Resp()
+
+            return _Sess()
+
+        def _fake_getaddrinfo(host, port, *args, **kwargs):
+            ip = "93.184.216.34" if host == "hop1.example" else "93.184.216.35"
+            return [(2, 1, 6, "", (ip, port))]
+
+        with (
+            patch("mcp_server.fetcher.socket.getaddrinfo", side_effect=_fake_getaddrinfo),
+            patch("mcp_server.fetcher.AsyncSession", side_effect=_fake_session_ctor),
+        ):
+            out = asyncio.run(_curl_get("https://hop1.example/start", timeout=5.0))
+
+        self.assertEqual(out.content, b"PINNED_OK")
+        self.assertEqual(len(seen_session_kwargs), 2)
+        if CurlOpt is not None:
+            self.assertEqual(
+                seen_session_kwargs[0]["curl_options"],
+                {CurlOpt.RESOLVE: ["hop1.example:443:93.184.216.34"]},
+            )
+            self.assertEqual(
+                seen_session_kwargs[1]["curl_options"],
+                {CurlOpt.RESOLVE: ["hop2.example:443:93.184.216.35"]},
+            )
 
     def test_bounded_body_aborts_producer_and_preserves_charset_and_h2_fallback(self) -> None:
         from mcp_server.fetcher import _curl_get, _read_bounded_body, decode_bounded_html
@@ -146,7 +211,13 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
                 return _H2BodyFailResp() if len(calls) == 1 else _H1OkResp()
 
         with patch("mcp_server.fetcher.AsyncSession", return_value=_FallbackSession()):
-            out = asyncio.run(_curl_get("https://example.com/page", timeout=5.0))
+            out = asyncio.run(
+                _curl_get(
+                    "https://example.com/page",
+                    timeout=5.0,
+                    resolve_entries=["example.com:443:93.184.216.34"],
+                )
+            )
         self.assertEqual(len(calls), 2)
         self.assertEqual(out.content, b"CLEAN_H1_BODY")
 

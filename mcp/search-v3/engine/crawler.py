@@ -212,24 +212,28 @@ class KatanaPipeline:
         if record.metadata.canonical_url or record.metadata.open_graph or record.forms:
             return
         from mcp_server.fetcher import (  # noqa: PLC0415
+            CurlOpt,
             MAX_DOWNLOAD_BYTES,
             _abort_response,
             _read_bounded_body,
             decode_bounded_html,
-            validate_public_url,
+            validate_public_url_resolved,
         )
 
         async with sem:
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
             deadline = asyncio.get_running_loop().time() + 10.0
             try:
-                safe_url = await validate_public_url(record.endpoint)
-                async with AsyncSession(
-                    impersonate="chrome",
-                    proxies=proxies,
-                    timeout=10.0,
-                    allow_redirects=False,
-                ) as session:
+                safe_url, resolve_entries = await validate_public_url_resolved(record.endpoint)
+                session_kwargs: dict[str, Any] = {
+                    "impersonate": "chrome",
+                    "proxies": proxies,
+                    "timeout": 10.0,
+                    "allow_redirects": False,
+                }
+                if resolve_entries and not proxies and CurlOpt is not None:
+                    session_kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve_entries}
+                async with AsyncSession(**session_kwargs) as session:
                     rem = max(0.2, deadline - asyncio.get_running_loop().time())
                     resp = await asyncio.wait_for(session.get(safe_url, stream=True), timeout=rem)
                     if resp.status_code != 200:

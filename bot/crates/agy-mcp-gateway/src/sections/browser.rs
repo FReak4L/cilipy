@@ -283,6 +283,16 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(169, 254, 169, 254),
+        IpAddr::V6(v6) => {
+            v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        }
+    }
+}
+
 /// Strict SSRF protection for remote browser requests (syntax & literal checks).
 pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Result<String, String> {
     let trimmed = raw_url.trim();
@@ -308,10 +318,8 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
         return Err("Access to cloud metadata endpoint is forbidden".to_string());
     }
     if let Ok(ip) = host_l.parse::<IpAddr>() {
-        if let IpAddr::V6(v6) = ip {
-            if v6.to_ipv4_mapped() == Some(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
-                return Err("Access to cloud metadata endpoint is forbidden".to_string());
-            }
+        if is_cloud_metadata_ip(ip) {
+            return Err("Access to cloud metadata endpoint is forbidden".to_string());
         }
         if !is_owner && is_non_public_ip(ip) {
             return Err(format!("SSRF guard: non-public IP '{ip}' blocked"));
@@ -355,7 +363,7 @@ async fn validate_browser_url_resolved(
     let mut first_ip: Option<IpAddr> = None;
     for sa in addrs {
         let ip = sa.ip();
-        if ip == IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
+        if is_cloud_metadata_ip(ip) {
             return Err("Access to cloud metadata endpoint is forbidden".to_string());
         }
         if !is_owner && is_non_public_ip(ip) {
@@ -631,7 +639,7 @@ pub async fn call_browser_tool(
             let (safe_url, host, pinned_ip) =
                 validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let mut cmd_args = vec!["--session".to_string(), session];
-            if !principal.is_owner {
+            if host.parse::<IpAddr>().is_err() {
                 if let Some(ip) = pinned_ip {
                     cmd_args.push("--args".to_string());
                     cmd_args.push(host_pin_chrome_args(&host, ip));
@@ -870,9 +878,14 @@ mod tests {
         assert!(validate_browser_url("http://127.0.0.1:8787/healthz", false).is_err());
         assert!(validate_browser_url("http://192.168.1.1/admin", false).is_err());
         assert!(validate_browser_url("file:///etc/passwd", true).is_err());
-        // H6 regression: IPv4-mapped IPv6, ULA, CGNAT, and symlink escape MUST be blocked
+        // H6 regression: IPv4-mapped IPv6, IPv6 metadata, ULA, CGNAT, and symlink escape MUST be blocked
         assert!(validate_browser_url("http://[::ffff:127.0.0.1]/admin", false).is_err());
         assert!(validate_browser_url("http://[::ffff:169.254.169.254]/latest", true).is_err());
+        assert!(validate_browser_url("http://[fd00:ec2::254]/latest/meta-data/", true).is_err());
+        assert!(is_cloud_metadata_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!is_cloud_metadata_ip("10.0.0.5".parse().unwrap()));
         assert!(validate_browser_url("http://[fd00::1]/internal", false).is_err());
         assert!(validate_browser_url("http://100.64.0.1/cgnat", false).is_err());
         let ws = tempfile::tempdir().unwrap();

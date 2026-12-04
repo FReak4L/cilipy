@@ -239,7 +239,7 @@ pub struct AgentTurnConfig {
     pub mcp_config_path: PathBuf,
     pub skills_dir: PathBuf,
     pub state_dir: PathBuf,
-    /// Persistent multi-turn session key (e.g. `"uncensored_1000000001"`). `None` = one-shot isolated.
+    /// Persistent multi-turn session key (e.g. `"uncensored_5541622063"`). `None` = one-shot isolated.
     pub session_key: Option<String>,
     pub max_steps: usize,
     pub max_tokens: u32,
@@ -2648,12 +2648,13 @@ pub async fn execute_agent_tool_with_state(
         let cfg_clone = cfg.clone();
         let state_clone = Arc::clone(state);
         let dispatcher: RpcToolDispatcher = Arc::new(move |tool_name, tool_args| {
-            let c = cfg_clone.clone();
+            let mut c = cfg_clone.clone();
             let st = Arc::clone(&state_clone);
             Box::pin(async move {
                 if allow_network && matches!(tool_name.as_str(), "web_search" | "fetch_url") {
                     return "CommandGuard DENIED: web_search/fetch_url cannot be invoked inside a network-enabled execute_code process; rerun with allow_network=false.".to_string();
                 }
+                c.allow_root = effective_allow_root && !st.is_tainted();
                 execute_core_agent_tool(&tool_name, &tool_args, &c, &st).await
             })
         });
@@ -2688,6 +2689,86 @@ pub async fn execute_agent_tool_with_state(
     }
 
     execute_core_agent_tool(name, args, cfg, state).await
+}
+
+/// Validate interactive `process_manage.write` input before it reaches the PTY so
+/// fragmented writes, control bytes, backslash line-continuations, and unclosed shell
+/// quotes cannot assemble a forbidden command across multiple writes.
+fn has_unclosed_shell_continuation(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double && !in_backtick => in_single = !in_single,
+            '"' if !in_single && !in_backtick => in_double = !in_double,
+            '`' if !in_single => in_backtick = !in_backtick,
+            _ => {}
+        }
+    }
+    if in_single || in_double || in_backtick || escaped {
+        return true;
+    }
+    let tail = s.trim_end_matches(['\r', '\n', ' ', '\t']);
+    let trailing_bs = tail.chars().rev().take_while(|&c| c == '\\').count();
+    trailing_bs % 2 == 1
+}
+
+fn validate_pty_write_input(
+    input: &str,
+    send_enter: bool,
+    guard_ctx: &CommandGuardContext<'_>,
+) -> std::result::Result<(), String> {
+    if !send_enter {
+        return Err(
+            "CommandGuard DENIED process_manage.write: fragmented PTY writes with send_enter=false are not allowed; send a complete command with send_enter=true.".to_string(),
+        );
+    }
+    if input
+        .bytes()
+        .any(|b| matches!(b, 0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f))
+    {
+        return Err(
+            "CommandGuard DENIED process_manage.write: control characters (backspace/escape/etc.) are not allowed in PTY command input.".to_string(),
+        );
+    }
+    // Collapse intra-write backslash line continuations so split lines are checked as one command.
+    let collapsed = input.replace("\\\r\n", "").replace("\\\n", "");
+    if has_unclosed_shell_continuation(&collapsed) {
+        return Err(
+            "CommandGuard DENIED process_manage.write: trailing backslash or unclosed quote continuation across PTY writes is not allowed; send a complete command in one write.".to_string(),
+        );
+    }
+    let check_cmd = |cmd: &str| -> std::result::Result<(), String> {
+        match evaluate_command(cmd, guard_ctx) {
+            CommandVerdict::Allowed => Ok(()),
+            CommandVerdict::Denied { rule, reason } => {
+                Err(format!("CommandGuard DENIED process_manage.write ({rule}): {reason}"))
+            }
+            CommandVerdict::NeedsApproval { risk, reason, .. } => Err(format!(
+                "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
+            )),
+        }
+    };
+    if !collapsed.trim().is_empty() {
+        check_cmd(&collapsed)?;
+    }
+    for line in collapsed.split(['\n', '\r']) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        check_cmd(line)?;
+    }
+    Ok(())
 }
 
 /// Non-recursive core tool dispatcher (callable directly from `execute_code` RPC without future cycles).
@@ -2888,12 +2969,6 @@ async fn execute_core_agent_tool(
                     let send_enter = args.get("send_enter").and_then(Value::as_bool).unwrap_or(true);
                     let ctrl_c = args.get("ctrl_c").and_then(Value::as_bool).unwrap_or(false);
                     if !input.is_empty() {
-                        if !send_enter {
-                            return "CommandGuard DENIED process_manage.write: fragmented PTY writes with send_enter=false are not allowed; send a complete command with send_enter=true.".to_string();
-                        }
-                        if input.bytes().any(|b| matches!(b, 0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f)) {
-                            return "CommandGuard DENIED process_manage.write: control characters (backspace/escape/etc.) are not allowed in PTY command input.".to_string();
-                        }
                         let guard_ctx = CommandGuardContext {
                             allow_root: cfg.allow_root,
                             cwd: &cfg.cwd,
@@ -2901,21 +2976,8 @@ async fn execute_core_agent_tool(
                             tainted: state.is_tainted(),
                             interactive: false,
                         };
-                        for line in input.split(['\n', '\r']) {
-                            if line.trim().is_empty() {
-                                continue;
-                            }
-                            match evaluate_command(line, &guard_ctx) {
-                                CommandVerdict::Allowed => {}
-                                CommandVerdict::Denied { rule, reason } => {
-                                    return format!("CommandGuard DENIED process_manage.write ({rule}): {reason}");
-                                }
-                                CommandVerdict::NeedsApproval { risk, reason, .. } => {
-                                    return format!(
-                                        "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
-                                    );
-                                }
-                            }
+                        if let Err(reason) = validate_pty_write_input(input, send_enter, &guard_ctx) {
+                            return reason;
                         }
                     }
                     match write_session_for_owner(
@@ -9356,9 +9418,9 @@ hello world
         let obj = arg_object(&o_str, "arguments").unwrap();
         assert_eq!(obj["path"], "src/");
 
-        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/1000000001/588809940/\nPlease improve the file and upload it.";
+        let prompt = "Put any file you want delivered to the user in: /root/agy-workspace/outbox/5541622063/588809940/\nPlease improve the file and upload it.";
         let outbox = extract_outbox_dir(prompt).expect("outbox extracted");
-        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/1000000001/588809940");
+        assert_eq!(outbox.to_string_lossy(), "/root/agy-workspace/outbox/5541622063/588809940");
         assert!(prompt_expects_file_delivery(prompt));
 
         let td = TempDir::new().unwrap();
@@ -10076,5 +10138,46 @@ Put any file you want delivered to the user in: {}/",
         assert!(extract_slot_markers_from_text(&final_service).is_empty(), "leftover slots:\n{final_service}");
         assert!(final_service.contains("    def add(self, a, b):\n        return a + b"));
         assert!(final_service.contains("    def ok(self, x):\n        return isinstance(x, (int, float))"));
+    }
+
+    #[tokio::test]
+    async fn pty_write_blocks_continuations_and_tainted_rpc_drops_root() {
+        let dir = TempDir::new().unwrap();
+        let guard_ctx = CommandGuardContext {
+            allow_root: true,
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            tainted: false,
+            interactive: false,
+        };
+        // Cross-write backslash continuation must be rejected before reaching PTY
+        assert!(validate_pty_write_input("cat \\", true, &guard_ctx).is_err());
+        // Intra-write backslash continuation assembling hardline credential read must be denied
+        assert!(validate_pty_write_input("cat \\\n/etc/agy-telegram/bot.env", true, &guard_ctx).is_err());
+        // Unclosed quote across writes must be rejected
+        assert!(validate_pty_write_input("cat '/etc/agy-telegram/", true, &guard_ctx).is_err());
+        // Fragmented send_enter=false and control chars must be rejected
+        assert!(validate_pty_write_input("echo hi", false, &guard_ctx).is_err());
+        assert!(validate_pty_write_input("echo\x08hi", true, &guard_ctx).is_err());
+        // Complete benign command must pass
+        assert!(validate_pty_write_input("echo 'hello world'", true, &guard_ctx).is_ok());
+
+        // Tainted root turn must drop root access inside execute_code RPC calls too
+        let cfg = test_cfg(&dir, true, false);
+        let state = Arc::new(TurnRuntimeState::new());
+        state.mark_tainted();
+        let out = execute_agent_tool_with_state(
+            "execute_code",
+            &json!({
+                "code": "import agy_tools as t\nprint(t.read_file('/etc/hostname'))\n"
+            }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(
+            out.contains("escapes workspace") || out.contains("outside workspace") || out.contains("Permission denied") || out.contains("Error:"),
+            "expected tainted execute_code RPC read_file('/etc/hostname') to be confined, got: {out}"
+        );
     }
 }
