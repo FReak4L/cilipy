@@ -9,7 +9,7 @@ import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 try:
     from curl_cffi import CurlOpt
@@ -87,21 +87,55 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
+def _normalize_ascii_host(raw_host: str) -> str:
+    """Convert Unicode/IDN hostnames to ASCII punycode (or keep IP literals) for libcurl CURLOPT_RESOLVE."""
+    cleaned = raw_host.strip().lower().rstrip(".")
+    if not cleaned:
+        raise FetchError("URL missing hostname")
+    try:
+        ipaddress.ip_address(cleaned)
+        return cleaned
+    except ValueError:
+        pass
+    try:
+        ascii_host = cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise FetchError(f"Invalid internationalized hostname: {raw_host!r}") from exc
+    if not ascii_host or any(ord(ch) >= 128 or ch.isspace() for ch in ascii_host):
+        raise FetchError(f"Hostname could not be normalized to ASCII: {raw_host!r}")
+    return ascii_host
+
+
 def _format_resolve_entry(host: str, port: int, ips: list[str]) -> str:
     formatted = [f"[{ip}]" if ":" in ip else ip for ip in sorted(set(ips))]
     return f"{host}:{port}:{','.join(formatted)}"
 
 
 async def validate_public_url_resolved(url: str) -> tuple[str, list[str]]:
-    """Validate HTTP(S) URL syntax, block SSRF to non-public IPs, and return `(url, curl_resolve_entries)`."""
+    """Validate HTTP(S) URL syntax, normalize IDN hostnames to ASCII, block SSRF to non-public IPs, and return `(url, curl_resolve_entries)`."""
     cleaned = url.strip()
     if not is_valid_http_url(cleaned):
         raise FetchError(f"Invalid or unsupported URL (only public http/https allowed): {url!r}")
     parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").strip().lower()
+    raw_host = (parsed.hostname or "").strip().lower()
+    host = _normalize_ascii_host(raw_host)
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
         raise FetchError(f"Blocked internal/local hostname: {host!r}")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    # Ensure the request URL uses the exact same ASCII hostname as CURLOPT_RESOLVE
+    if host != raw_host:
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo += f":{parsed.password}"
+            userinfo += "@"
+        host_for_netloc = f"[{host}]" if ":" in host else host
+        netloc = f"{userinfo}{host_for_netloc}"
+        if parsed.port is not None:
+            netloc += f":{parsed.port}"
+        cleaned = urlunparse(parsed._replace(netloc=netloc))
 
     # Direct IP literal check (already pinned by URL; no DNS lookup needed)
     try:
