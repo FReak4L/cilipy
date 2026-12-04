@@ -151,7 +151,7 @@ const NON_ROOT_ALLOWED_MCPS: &[&str] = &[
     "graphify",
 ];
 
-/// Returns  when an upstream MCP server/tool pair may be invoked without .
+/// Returns `true` when an upstream MCP server/tool pair may be invoked without `root_access`.
 pub fn is_non_root_allowed_mcp(server_name: &str, tool_name: &str) -> bool {
     let srv = server_name.trim().to_ascii_lowercase();
     let tool = tool_name.trim().to_ascii_lowercase();
