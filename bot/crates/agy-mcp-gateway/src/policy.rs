@@ -120,7 +120,15 @@ impl PolicyEngine {
             };
         }
 
-        // 4. Capability checks by risk level
+        // 4. Capability checks by risk level & sensitive tool ownership
+        if matches!(tool, "session_handoff_read" | "session_handoff_write")
+            && !principal.is_owner
+            && !principal.allow_root_access
+        {
+            return PolicyDecision::Deny {
+                reason: format!("Tool '{tool}' requires owner or root_access scope"),
+            };
+        }
         let is_delegated_ai_exec = matches!(tool, "oh_delegate_agent" | "oh_dev_loop");
         match risk {
             ToolRisk::ReadOnly => {}
@@ -377,6 +385,35 @@ mod tests {
                 &json!({"task": "t2"})
             ),
             PolicyDecision::Deny { ref reason } if reason.contains("Daily AI execution cap")
+        ));
+
+        // PR #98 regression: session_handoff_read requires owner or root_access even with Sessions section
+        let mut research = dev_principal();
+        research.principal_id = "key:research-sessions".to_string();
+        research.is_owner = false;
+        research.allow_root_access = false;
+        research.sections = std::collections::BTreeSet::from([SectionId::Sessions]);
+        assert!(matches!(
+            eng.evaluate(
+                &research,
+                SectionId::Sessions,
+                "session_handoff_read",
+                ToolRisk::ReadOnly,
+                &json!({})
+            ),
+            PolicyDecision::Deny { ref reason } if reason.contains("owner or root_access")
+        ));
+        let mut root_reader = research.clone();
+        root_reader.allow_root_access = true;
+        assert!(matches!(
+            eng.evaluate(
+                &root_reader,
+                SectionId::Sessions,
+                "session_handoff_read",
+                ToolRisk::ReadOnly,
+                &json!({})
+            ),
+            PolicyDecision::Allow
         ));
     }
 }

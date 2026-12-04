@@ -989,7 +989,7 @@ body {
 
   var initData = (tg && typeof tg.initData === "string") ? tg.initData : "";
   if (!initData) {
-    showMsg("این ویجت فقط داخل ربات تلگرام (@your_agy_bot) اجرا می‌شود.", true);
+    showMsg("این ویجت فقط داخل ربات تلگرام (@freak_4l_bot) اجرا می‌شود.", true);
     return;
   }
 
@@ -1582,11 +1582,15 @@ fn check_private_widget_owner(
     rec: &crate::store::WebAppWidgetRecord,
     auth_uid: i64,
 ) -> std::result::Result<(), Response> {
-    if rec.shared_widget_id.is_none() {
-        if let Some(cid) = rec.chat_id {
-            if cid > 0 && cid != auth_uid {
+    if !rec.is_shared {
+        match rec.chat_id {
+            Some(cid) if cid > 0 && cid != auth_uid => {
                 return Err(json_err(StatusCode::FORBIDDEN, "forbidden_widget_owner"));
             }
+            None => {
+                return Err(json_err(StatusCode::FORBIDDEN, "forbidden_widget_owner"));
+            }
+            Some(_) => {}
         }
     }
     Ok(())
@@ -1834,4 +1838,50 @@ pub fn build_webapp_router(state: WebAppState) -> Router {
         .route("/api/w/{wid}/state", post(handle_widget_state))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::WebAppWidgetRecord;
+
+    #[test]
+    fn private_widget_owner_enforces_is_shared_and_denies_missing_chat_id() {
+        // Private widget with shared_widget_id set must STILL enforce ownership when is_shared == false
+        let private_with_id = WebAppWidgetRecord {
+            wid: "w1".into(),
+            is_shared: false,
+            shared_widget_id: Some("custom-id".into()),
+            chat_id: Some(1001),
+            ..Default::default()
+        };
+        assert!(check_private_widget_owner(&private_with_id, 1001).is_ok());
+        assert!(check_private_widget_owner(&private_with_id, 2002).is_err());
+
+        // Non-shared widget with missing chat_id must fail closed
+        let missing_owner = WebAppWidgetRecord {
+            wid: "w2".into(),
+            is_shared: false,
+            chat_id: None,
+            ..Default::default()
+        };
+        assert!(check_private_widget_owner(&missing_owner, 1001).is_err());
+
+        // Group chat widget (negative chat_id) and truly shared widget keep existing access
+        let group_widget = WebAppWidgetRecord {
+            wid: "w3".into(),
+            is_shared: false,
+            chat_id: Some(-100123456),
+            ..Default::default()
+        };
+        assert!(check_private_widget_owner(&group_widget, 2002).is_ok());
+
+        let shared_widget = WebAppWidgetRecord {
+            wid: "w4".into(),
+            is_shared: true,
+            chat_id: Some(1001),
+            ..Default::default()
+        };
+        assert!(check_private_widget_owner(&shared_widget, 2002).is_ok());
+    }
 }

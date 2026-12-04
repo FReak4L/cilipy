@@ -342,15 +342,31 @@ def safe_extract_rec(zpath, dest, depth, counters):
             raise RuntimeError(f"Zip bomb limit exceeded: >{MAX_ZIP_FILES} entries")
         declared_total = 0
         for info in infos:
-            if not info.is_dir():
-                if info.file_size > MAX_ZIP_FILE_BYTES:
-                    raise RuntimeError(f"Zip bomb limit exceeded: entry {info.filename} > {MAX_ZIP_FILE_BYTES} bytes")
-                declared_total += info.file_size
-                if counters['bytes'] + declared_total > MAX_ZIP_TOTAL_BYTES:
-                    raise RuntimeError(f"Zip bomb limit exceeded: declared size > {MAX_ZIP_TOTAL_BYTES} bytes")
-        bad = zf.testzip()
-        if bad is not None:
-            raise RuntimeError(f"CRC corrupt entry in {os.path.basename(zpath)}: {bad}")
+            if info.is_dir():
+                if info.file_size != 0:
+                    raise RuntimeError(f"Zip bomb limit exceeded: directory entry {info.filename} has nonzero size {info.file_size}")
+                continue
+            if info.file_size > MAX_ZIP_FILE_BYTES:
+                raise RuntimeError(f"Zip bomb limit exceeded: entry {info.filename} > {MAX_ZIP_FILE_BYTES} bytes")
+            declared_total += info.file_size
+            if counters['bytes'] + declared_total > MAX_ZIP_TOTAL_BYTES:
+                raise RuntimeError(f"Zip bomb limit exceeded: declared size > {MAX_ZIP_TOTAL_BYTES} bytes")
+        # Bounded per-ZipInfo CRC pass (avoids zf.testzip() name lookup re-reading duplicate names)
+        crc_bytes = 0
+        for info in infos:
+            try:
+                entry_read = 0
+                with zf.open(info, 'r') as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        entry_read += len(chunk)
+                        crc_bytes += len(chunk)
+                        if (info.is_dir() and entry_read > 0) or entry_read > MAX_ZIP_FILE_BYTES or counters['bytes'] + crc_bytes > MAX_ZIP_TOTAL_BYTES:
+                            raise RuntimeError(f"Zip bomb limit exceeded during CRC validation: {info.filename}")
+            except zipfile.BadZipFile:
+                raise RuntimeError(f"CRC corrupt entry in {os.path.basename(zpath)}: {info.filename}")
         for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
             if mode == stat.S_IFLNK:
@@ -486,7 +502,10 @@ total_bytes = 0
 
 zip_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
 with zipfile.ZipFile(zip_path, 'r') as zf:
-    for info in zf.infolist():
+    infos = zf.infolist()
+    if len(infos) > MAX_ZIP_FILES:
+        raise RuntimeError(f"Zip bomb blocked: >{MAX_ZIP_FILES} entries")
+    for info in infos:
         # Skip symlinks (unix external_attr)
         mode = (info.external_attr >> 16) & 0o170000
         if mode == stat.S_IFLNK:
@@ -494,12 +513,14 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         target = os.path.realpath(os.path.join(dest_dir, info.filename))
         if not (target == dest_dir or target.startswith(dest_dir + os.sep)):
             raise RuntimeError(f"Zip Slip blocked: {info.filename}")
+        file_count += 1
+        if file_count > MAX_ZIP_FILES:
+            raise RuntimeError(f"Zip bomb blocked: >{MAX_ZIP_FILES} entries")
         if info.is_dir():
+            if info.file_size != 0:
+                raise RuntimeError(f"Zip bomb blocked: directory entry {info.filename} has nonzero size")
             os.makedirs(target, exist_ok=True)
         else:
-            file_count += 1
-            if file_count > MAX_ZIP_FILES:
-                raise RuntimeError(f"Zip bomb blocked: >{MAX_ZIP_FILES} files")
             if info.file_size > MAX_ZIP_FILE_BYTES:
                 raise RuntimeError(f"Zip bomb blocked: entry exceeds {MAX_ZIP_FILE_BYTES} bytes")
             os.makedirs(os.path.dirname(target), exist_ok=True)
