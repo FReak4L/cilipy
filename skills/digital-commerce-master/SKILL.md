@@ -23,7 +23,7 @@ Identify your operating tier and follow **only** the matching control loop so we
 
 | Tier | Model Class | Control Mode | Batch Limit | Required Verification |
 |---|---|---|---|---|
-| **Tier-L (Deterministic)** | Small / fast / local (`7B–32B`, `flash-lite`, `haiku`) | Follow the **Finite-State Machine (§3)** literally. Execute 1 atomic SKU/topic at a time. **MUST** run `python3 scripts/validate_catalog.py <input.json>` for every check. Never improvise regexes or bulk rewrites. | `1–5` items/turn | `validate_catalog.py` PASS + exact field diff print |
+| **Tier-L (Deterministic)** | Small / fast / local (`7B–32B`, `flash-lite`, `haiku`) | Follow the **Finite-State Machine (§3)** literally. Execute 1 atomic SKU/topic at a time. **MUST** run `python3 scripts/validate_catalog.py <input.json>` for every catalog/SKU check (or rubric/unit checks for offline non-catalog tasks per §3). Never improvise regexes or bulk rewrites. | `1–5` items/turn | `validate_catalog.py` (or offline rubric) PASS + exact field diff print |
 | **Tier-M (Structured)** | Standard coding/writing (`sonnet`, `flash`, `gpt-5-mini`) | Run **Progressive Disclosure (§2)** + Patch-Only scripts + `unittest` suite + Self-Critique rubric before any live apply. | `10–40` items/turn | Full `unittest` PASS + dry-run JSON + Diff-Lock |
 | **Tier-H (Adversarial Frontier)** | Frontier reasoning (`pro`, `opus`, `o3/gpt-5.4`) | Activate **5 Cognitive Lenses** (`First-Principles`, `Skeptic`, `Pre-Mortem`, `Builder`, `Second-Order`) + spawn **Independent Superpowers Reviewer subagent** (`NO-GO -> CONDITIONAL-GO -> GO`) before any live write. | Full catalog (`80–300+`) via sharded Patch-Only | Independent `GO` + `unittest` PASS + post-apply live HTML/API verification |
 
