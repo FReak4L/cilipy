@@ -259,7 +259,9 @@ class KatanaPipeline:
                     "timeout": 10.0,
                     "allow_redirects": False,
                 }
-                if resolve_entries and CurlOpt is not None:
+                if resolve_entries:
+                    if CurlOpt is None:
+                        return
                     session_kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve_entries}
                 async with AsyncSession(**session_kwargs) as session:
                     rem = max(0.2, deadline - asyncio.get_running_loop().time())

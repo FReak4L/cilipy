@@ -687,22 +687,23 @@ async fn process_jsonrpc_message(
             }
         }
         "resources/list" => {
+            let cfg = rt.cfg_store.snapshot();
             let mut resources = vec![
                 json!({"uri": "agy://gateway/status", "name": "Gateway Status", "mimeType": "application/json", "description": "Live gateway health, enabled sections, and limits"}),
             ];
-            if principal.has_section(SectionId::Models) {
+            if can_access_section(&cfg, principal, SectionId::Models) {
                 resources.push(json!({"uri": "agy://models/catalog", "name": "Models Catalog", "mimeType": "application/json", "description": "Available Antigravity, Grok, and Venice Uncensored models"}));
             }
-            if principal.has_section(SectionId::Sessions) {
+            if can_access_section(&cfg, principal, SectionId::Sessions) {
                 resources.push(json!({"uri": "agy://sessions/recent", "name": "Recent Sessions", "mimeType": "application/json", "description": "Recent bot conversations and active session ID"}));
                 if principal.is_owner || principal.allow_root_access {
                     resources.push(json!({"uri": "agy://sessions/handoff", "name": "Session Handoff", "mimeType": "text/markdown", "description": "Current .handoff continuity summary"}));
                 }
             }
-            if principal.has_section(SectionId::Skillhub) {
+            if can_access_section(&cfg, principal, SectionId::Skillhub) {
                 resources.push(json!({"uri": "agy://skillhub/roster", "name": "SkillHub Roster", "mimeType": "text/markdown", "description": "Superpowers, Anthropic Official Skills, and source matrix"}));
             }
-            if principal.has_section(SectionId::Optimizer) {
+            if can_access_section(&cfg, principal, SectionId::Optimizer) {
                 resources.push(json!({"uri": "agy://optimizer/telemetry", "name": "Optimizer Telemetry", "mimeType": "application/json", "description": "RO cache hit rate, AI concurrency slots, and pool health"}));
             }
             Some((
@@ -1038,11 +1039,24 @@ async fn execute_catalog_tool(
         }
     }
 
+    // For delegated OpenHands AI calls, acquire the concurrency permit BEFORE consuming
+    // daily AI quota (covers both Allow and HITL-approved paths; if quota fails, permit drops).
+    let delegated_ai_permit = if matches!(spec.name.as_str(), "oh_delegate_agent" | "oh_dev_loop") {
+        let permit = rt.policy.try_acquire_ai_slot().ok_or_else(|| {
+            "AI concurrency limit reached (max_mcp_ai_concurrency); retry shortly".to_string()
+        })?;
+        rt.policy.consume_daily_ai_budget(principal)?;
+        Some(permit)
+    } else {
+        None
+    };
+
     if async_mode {
         let env = Arc::clone(&rt.section_env);
         let princ = principal.clone();
         let spec_c = spec.clone();
         let tid = rt.tasks.spawn_tracked(&principal.principal_id, &spec.name, move |cancel| async move {
+            let _permit = delegated_ai_permit;
             let val = dispatch_section_tool(&env, &princ, &spec_c, args, cancel).await?;
             let raw_txt = value_to_text(&val);
             let clean = sanitize_tool_output(&raw_txt, spec_c.untrusted_output, DEFAULT_TOOL_OUTPUT_MAX_BYTES);
@@ -1058,6 +1072,7 @@ async fn execute_catalog_tool(
     }
 
     let (_tx, rx) = watch::channel(false);
+    let _permit = delegated_ai_permit;
     let val = dispatch_section_tool(&rt.section_env, principal, &spec, args, rx).await?;
     let raw_txt = value_to_text(&val);
     Ok(sanitize_tool_output(
@@ -1083,14 +1098,22 @@ fn value_to_text(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+fn can_access_section(
+    cfg: &crate::config::GatewayConfig,
+    principal: &AuthenticatedPrincipal,
+    sec: SectionId,
+) -> bool {
+    cfg.is_section_enabled(sec) && (principal.is_owner || principal.has_section(sec))
+}
+
 async fn read_resource(
     rt: &Arc<McpRuntime>,
     principal: &AuthenticatedPrincipal,
     uri: &str,
 ) -> std::result::Result<(&'static str, String), String> {
+    let cfg = rt.cfg_store.snapshot();
     match uri {
         "agy://gateway/status" => {
-            let cfg = rt.cfg_store.snapshot();
             let txt = serde_json::to_string_pretty(&json!({
                 "mode": cfg.mode.as_str(),
                 "primary_domain": cfg.primary_domain,
@@ -1103,8 +1126,8 @@ async fn read_resource(
             Ok(("application/json", txt))
         }
         "agy://models/catalog" => {
-            if !principal.has_section(SectionId::Models) {
-                return Err("Permission denied: resource 'agy://models/catalog' requires 'models' section scope".to_string());
+            if !can_access_section(&cfg, principal, SectionId::Models) {
+                return Err("Permission denied: resource 'agy://models/catalog' requires enabled 'models' section scope".to_string());
             }
             let (_tx, rx) = watch::channel(false);
             let val = crate::sections::models::call_models_tool(
@@ -1122,17 +1145,17 @@ async fn read_resource(
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))
         }
         "agy://sessions/recent" => {
-            if !principal.has_section(SectionId::Sessions) {
-                return Err("Permission denied: resource 'agy://sessions/recent' requires 'sessions' section scope".to_string());
+            if !can_access_section(&cfg, principal, SectionId::Sessions) {
+                return Err("Permission denied: resource 'agy://sessions/recent' requires enabled 'sessions' section scope".to_string());
             }
             let val = rt.section_env.host.list_sessions(10);
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))
         }
         "agy://sessions/handoff" => {
-            if !principal.has_section(SectionId::Sessions)
+            if !can_access_section(&cfg, principal, SectionId::Sessions)
                 || (!principal.is_owner && !principal.allow_root_access)
             {
-                return Err("Permission denied: resource 'agy://sessions/handoff' requires owner/root sessions scope".to_string());
+                return Err("Permission denied: resource 'agy://sessions/handoff' requires owner/root enabled sessions scope".to_string());
             }
             let val = crate::sections::sessions::call_sessions_tool(
                 &*rt.section_env.host,
@@ -1148,8 +1171,8 @@ async fn read_resource(
             ))
         }
         "agy://skillhub/roster" => {
-            if !principal.has_section(SectionId::Skillhub) {
-                return Err("Permission denied: resource 'agy://skillhub/roster' requires 'skillhub' section scope".to_string());
+            if !can_access_section(&cfg, principal, SectionId::Skillhub) {
+                return Err("Permission denied: resource 'agy://skillhub/roster' requires enabled 'skillhub' section scope".to_string());
             }
             let txt = agy_ext::skill_hub::call_hub_tool(
                 &rt.section_env.state_dir,
@@ -1160,8 +1183,8 @@ async fn read_resource(
             Ok(("text/markdown", txt))
         }
         "agy://optimizer/telemetry" => {
-            if !principal.has_section(SectionId::Optimizer) {
-                return Err("Permission denied: resource 'agy://optimizer/telemetry' requires 'optimizer' section scope".to_string());
+            if !can_access_section(&cfg, principal, SectionId::Optimizer) {
+                return Err("Permission denied: resource 'agy://optimizer/telemetry' requires enabled 'optimizer' section scope".to_string());
             }
             let (hits, misses) = agy_ext::mcp_client::global_mcp_pool().ro_cache_stats();
             let txt = serde_json::to_string_pretty(&json!({

@@ -177,8 +177,59 @@ impl PolicyEngine {
             };
         }
 
-        // 6. Daily AI budget check (anti-ban quota protection)
-        if risk == ToolRisk::AiModelRun || is_delegated_ai_exec {
+        // 6. HITL (Human-in-the-Loop Telegram approval) & Daily AI budget check
+        // Check HighRiskExec policy action BEFORE consuming daily AI quota so denied or
+        // pending-HITL calls never burn quota.
+        if risk == ToolRisk::HighRiskExec {
+            let action = if principal.is_owner {
+                cfg.owner_high_risk_action
+            } else {
+                cfg.non_owner_high_risk_action
+            };
+            match action {
+                RiskAction::Deny => {
+                    return PolicyDecision::Deny {
+                        reason: format!("High-risk tool '{tool}' is blocked by gateway policy"),
+                    };
+                }
+                RiskAction::AskTelegram => {
+                    if is_delegated_ai_exec {
+                        let cap = principal
+                            .daily_ai_cap
+                            .unwrap_or(cfg.limits.default_daily_ai_cap);
+                        if cap > 0 && !self.peek_daily_ai_budget(&principal.principal_id, cap) {
+                            return PolicyDecision::Deny {
+                                reason: format!(
+                                    "Daily AI execution cap ({cap}) reached for key '{}'",
+                                    principal.label
+                                ),
+                            };
+                        }
+                    }
+                    return PolicyDecision::RequireHitl {
+                        reason: format!("High-risk tool '{tool}' requires Owner approval in Telegram"),
+                    };
+                }
+                RiskAction::Allow => {}
+            }
+        }
+
+        // Delegated AI tools defer quota consumption until after HITL approval AND
+        // concurrency-permit acquisition in `protocol.rs`, so a saturated AI pool never
+        // burns daily quota. Still fail fast here if the cap is already exhausted.
+        if is_delegated_ai_exec {
+            let cap = principal
+                .daily_ai_cap
+                .unwrap_or(cfg.limits.default_daily_ai_cap);
+            if cap > 0 && !self.peek_daily_ai_budget(&principal.principal_id, cap) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "Daily AI execution cap ({cap}) reached for key '{}'",
+                        principal.label
+                    ),
+                };
+            }
+        } else if risk == ToolRisk::AiModelRun {
             let cap = principal
                 .daily_ai_cap
                 .unwrap_or(cfg.limits.default_daily_ai_cap);
@@ -187,24 +238,6 @@ impl PolicyEngine {
                     reason: format!("Daily AI execution cap ({cap}) reached for key '{}'", principal.label),
                 };
             }
-        }
-
-        // 7. HITL (Human-in-the-Loop Telegram approval) for HighRiskExec
-        if risk == ToolRisk::HighRiskExec {
-            let action = if principal.is_owner {
-                cfg.owner_high_risk_action
-            } else {
-                cfg.non_owner_high_risk_action
-            };
-            return match action {
-                RiskAction::Allow => PolicyDecision::Allow,
-                RiskAction::AskTelegram => PolicyDecision::RequireHitl {
-                    reason: format!("High-risk tool '{tool}' requires Owner approval in Telegram"),
-                },
-                RiskAction::Deny => PolicyDecision::Deny {
-                    reason: format!("High-risk tool '{tool}' is blocked by gateway policy"),
-                },
-            };
         }
 
         PolicyDecision::Allow
@@ -229,6 +262,28 @@ impl PolicyEngine {
         }
         entry.push_back(now);
         true
+    }
+
+    fn peek_daily_ai_budget(&self, principal_id: &str, cap: u32) -> bool {
+        let today = day_bucket_utc();
+        match self.daily_ai_counts.get(principal_id) {
+            Some(entry) if entry.0 == today => entry.1 < cap,
+            _ => true,
+        }
+    }
+
+    /// Record/consume one unit of daily AI execution quota (used after HITL approves a delegated AI call).
+    pub fn consume_daily_ai_budget(&self, principal: &AuthenticatedPrincipal) -> std::result::Result<(), String> {
+        let cap = principal
+            .daily_ai_cap
+            .unwrap_or(self.cfg_store.snapshot().limits.default_daily_ai_cap);
+        if cap > 0 && !self.check_daily_ai_budget(&principal.principal_id, cap) {
+            return Err(format!(
+                "Daily AI execution cap ({cap}) reached for key '{}'",
+                principal.label
+            ));
+        }
+        Ok(())
     }
 
     fn check_daily_ai_budget(&self, principal_id: &str, cap: u32) -> bool {
@@ -366,6 +421,7 @@ mod tests {
         let mut capped = dev_principal();
         capped.principal_id = "key:capped-deleg".to_string();
         capped.daily_ai_cap = Some(1);
+        // HITL-pending call must NOT burn daily AI quota until actually approved/consumed
         assert!(matches!(
             eng.evaluate(
                 &capped,
@@ -376,6 +432,19 @@ mod tests {
             ),
             PolicyDecision::RequireHitl { .. }
         ));
+        // Second call before approval still sees RequireHitl (quota was not burned by denied/pending HITL)
+        assert!(matches!(
+            eng.evaluate(
+                &capped,
+                SectionId::Openhands,
+                "oh_delegate_agent",
+                ToolRisk::HighRiskExec,
+                &json!({"task": "t1b"})
+            ),
+            PolicyDecision::RequireHitl { .. }
+        ));
+        // Once HITL approves and consumes the 1 daily slot, next call is denied
+        assert!(eng.consume_daily_ai_budget(&capped).is_ok());
         assert!(matches!(
             eng.evaluate(
                 &capped,

@@ -989,7 +989,7 @@ body {
 
   var initData = (tg && typeof tg.initData === "string") ? tg.initData : "";
   if (!initData) {
-    showMsg("این ویجت فقط داخل ربات تلگرام (@freak_4l_bot) اجرا می‌شود.", true);
+    showMsg("این ویجت فقط داخل ربات تلگرام (@your_agy_bot) اجرا می‌شود.", true);
     return;
   }
 
@@ -1584,7 +1584,7 @@ fn check_private_widget_owner(
 ) -> std::result::Result<(), Response> {
     if !rec.is_shared {
         match rec.chat_id {
-            Some(cid) if cid > 0 && cid != auth_uid => {
+            Some(cid) if cid >= 0 && cid != auth_uid => {
                 return Err(json_err(StatusCode::FORBIDDEN, "forbidden_widget_owner"));
             }
             None => {
@@ -1858,7 +1858,7 @@ mod tests {
         assert!(check_private_widget_owner(&private_with_id, 1001).is_ok());
         assert!(check_private_widget_owner(&private_with_id, 2002).is_err());
 
-        // Non-shared widget with missing chat_id must fail closed
+        // Non-shared widget with missing or zero chat_id must fail closed
         let missing_owner = WebAppWidgetRecord {
             wid: "w2".into(),
             is_shared: false,
@@ -1866,6 +1866,13 @@ mod tests {
             ..Default::default()
         };
         assert!(check_private_widget_owner(&missing_owner, 1001).is_err());
+        let zero_owner = WebAppWidgetRecord {
+            wid: "w2b".into(),
+            is_shared: false,
+            chat_id: Some(0),
+            ..Default::default()
+        };
+        assert!(check_private_widget_owner(&zero_owner, 1001).is_err());
 
         // Group chat widget (negative chat_id) and truly shared widget keep existing access
         let group_widget = WebAppWidgetRecord {

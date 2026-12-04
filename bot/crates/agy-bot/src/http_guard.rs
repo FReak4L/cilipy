@@ -67,14 +67,14 @@ pub fn extract_client_ip(peer: Option<SocketAddr>, headers: &HeaderMap) -> (Stri
     let is_loopback_peer = peer.map(|a| a.ip().is_loopback()).unwrap_or(true);
     if is_loopback_peer {
         let xff_remote = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|xff| {
-                xff.rsplit(',')
-                    .map(str::trim)
-                    .filter_map(|c| c.parse::<IpAddr>().ok())
-                    .find(|ip| !ip.is_loopback())
-            });
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|xff| xff.rsplit(','))
+            .map(str::trim)
+            .filter_map(|c| c.parse::<IpAddr>().ok())
+            .find(|ip| !ip.is_loopback());
         if let Some(ip) = xff_remote {
             return (ip.to_string(), false);
         }
