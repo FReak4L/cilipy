@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# Close one task of an inline plan execution in a single call: run the task's
-# test command, keep its full output in the workspace, print the tail, and —
-# only if the command succeeded — append the completion line to the ledger.
-# A failing command records nothing: the task is not complete.
-#
+# Self-contained inline plan task closer (works in both git and non-git workspaces).
+# Runs TEST_COMMAND, keeps full output in the collision-free plan scratch dir, prints tail,
+# and ONLY on exit 0 appends a verified completion record to the plan ledger.
 # Usage: task-done PLAN_FILE TASK_NUMBER BASE -- TEST_COMMAND [ARGS...]
-#   BASE is the SHA task-start printed; the completion line records BASE..HEAD.
-# Exit: the test command's exit status.
 set -euo pipefail
 
 if [ $# -lt 5 ] || [ "$4" != "--" ]; then
@@ -18,18 +14,28 @@ plan=$1
 n=$2
 base=$3
 shift 4
-sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
 
-# The repository the workspace and ledger belong to (see sdd-repo); BASE and
-# HEAD are read there, not in the bare cwd.
-repo=$("${BASH:-bash}" "$sdd/sdd-repo" --with-commit)
-git -C "$repo" rev-parse --verify --quiet "$base" >/dev/null || { echo "bad BASE: $base" >&2; exit 2; }
+if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+  echo "task-done: TASK_NUMBER must be a positive integer, got: $n" >&2
+  exit 2
+fi
 
-dir=$("$sdd/sdd-workspace" "$plan")
-log="$dir/task-${n}-tests.log"
-ledger="$dir/progress.md"
+if repo=$(git rev-parse --show-toplevel 2>/dev/null); then
+  ws_id="$repo"
+else
+  repo=""
+  ws_id="$(pwd -P)"
+fi
 
-# Render the command the way a person would type it, for the ledger line.
+plan_dir="$(cd "$(dirname "$plan")" 2>/dev/null && pwd -P || pwd -P)"
+plan_abs="${plan_dir}/$(basename "$plan")"
+plan_slug=$(basename "$plan" .md | tr -cs 'A-Za-z0-9._-' '_')
+key_hash=$(printf '%s\0%s' "$ws_id" "$plan_abs" | sha256sum | cut -c1-12)
+ws="${TMPDIR:-/tmp}/plan-runs/${plan_slug}-${key_hash}"
+mkdir -p "$ws"
+log="$ws/task-${n}-tests.log"
+ledger="$ws/progress.md"
+
 cmd=""
 for a in "$@"; do
   case "$a" in
@@ -42,14 +48,22 @@ cmd=${cmd# }
 rc=0
 "$@" > "$log" 2>&1 || rc=$?
 
-tail -n 5 "$log"
+tail -n 8 "$log"
 if [ "$rc" -ne 0 ]; then
   echo "task-done: test command exited $rc; Task $n NOT recorded (full output: $log)" >&2
   exit "$rc"
 fi
 
 last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1) || last="(no output)"
-[ -f "$ledger" ] || printf '# SDD ledger — plan: %s\n' "$plan" > "$ledger"
-line="Task $n: complete (commits $(git -C "$repo" rev-parse --short=7 "$base")..$(git -C "$repo" rev-parse --short=7 HEAD), tests: $cmd → $last)"
+[ -f "$ledger" ] || printf '# Plan ledger — plan: %s\n' "$plan_abs" > "$ledger"
+
+if [ "$base" != "nogit" ] && [ "$base" != "unborn" ] && [ -n "$repo" ]; then
+  b7=$(git -C "$repo" rev-parse --short=7 "$base" 2>/dev/null || echo "$base")
+  h7=$(git -C "$repo" rev-parse --short=7 HEAD 2>/dev/null || echo "HEAD")
+  line="Task $n: complete (commits ${b7}..${h7}, tests: $cmd -> $last)"
+else
+  line="Task $n: complete (workspace: $base, tests: $cmd -> $last)"
+fi
+
 printf '%s\n' "$line" >> "$ledger"
 echo "ledger: $line"

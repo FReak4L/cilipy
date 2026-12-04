@@ -16,8 +16,16 @@ metadata:
 Split when **all** hold: ≥2 subtasks that can proceed independently; each is big enough to be worth
 a fresh context (>~10 min of work or a large read); outputs can be verified separately.
 Do **not** split: small tasks, tightly coupled edits behind one interface, one-file changes,
-or when the plan itself is still unclear (frame and plan first). Swarm is preview and quota-heavy:
-use it only when parallelism clearly pays off; otherwise a single agent or a couple of subagents.
+or when the plan itself is still unclear (frame and plan first). Default to `invoke_subagent`
+(or `.parallel/` worktrees); NEVER start native `/swarm` unless the user explicitly invoked `/swarm`.
+
+### Team Sizing & Preset Matrix
+| Complexity | Size | Preset Composition | Tool Isolation |
+|---|---|---|---|
+| Simple | 1–2 | 1 implementer + 1 verifier | `readonly:true` for reviewers/researchers |
+| Moderate | 2–3 | 2–3 disjoint domain reviewers (or 2 writers + 1 verifier) | Disjoint `owns` globs; auto-worktree on overlap |
+| Complex | 3–4 | 3 specialized analysts/writers + 1 verifier | Compact Q+context briefs only (anti-anchoring) |
+| Very Complex | 4–5 | Max 4 writers + 1 dedicated verifier/integrator | Disk-backed `.parallel/<run>/board.md` state |
 
 ### Team Sizing & Preset Matrix
 | Complexity | Size | Preset Composition | Tool Isolation |
@@ -42,5 +50,5 @@ use it only when parallelism clearly pays off; otherwise a single agent or a cou
 5. Merge + cross-verify (`multi-agent-result-merging`): preserve **Strongest Dissent** rather than smoothing conflicts away; run parallel verification fan-out on risky merges; share durable findings via `multi-agent-shared-state`.
 6. Final `self-critique` and `verification-before-completion`, then report.
 
-Related skills: dispatching-parallel-agents, subagent-driven-development, parallel-debugging,
-parallel-feature-development, multi-reviewer-patterns, review-swarm, bug-hunt-swarm.
+Related skills: dispatching-parallel-agents, parallel-debugging, agent-brief-template,
+multi-agent-result-merging, multi-agent-shared-state, executing-plans, cognitive-mapping.

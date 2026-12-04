@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/FReak4L/cilipy?sort=semver)](https://github.com/FReak4L/cilipy/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A modular, security-hardened Telegram bridge and AI tooling stack built around a 7-crate Rust runtime (`agy-telegram` + MCP Gateway), Markdown agent rules & 24 skills, 11 MCP servers (`search-v3`, `skills-catalog`, `ai-memory`, `skillhub`, `openhands`, `venice-uncensored`, `browser`, `graphify`, `gortex`, `skillport`, `context7`), and GitOps CI/CD self-update automation.
+A modular, security-hardened Telegram bridge and AI tooling stack built around a 7-crate Rust runtime (`agy-telegram` + MCP Gateway), Markdown agent rules & reusable skills, 11 MCP servers (`search-v3`, `skills-catalog`, `ai-memory`, `skillhub`, `openhands`, `venice-uncensored`, `browser`, `graphify`, `gortex`, `skillport`, `context7`), and GitOps CI/CD self-update automation.
 
 ---
 
@@ -16,7 +16,7 @@ A modular, security-hardened Telegram bridge and AI tooling stack built around a
 |---|---|---|
 | Core Rust Bot & MCP Gateway | `bot/` | 7-crate workspace (`agy-core`, `agy-render`, `agy-net`, `agy-ext`, `agy-widgets`, `agy-mcp-gateway`, `agy-bot`) |
 | Agent Rules (`.md`) | `rules/` | Global behavioral & operational Markdown rules including mandatory `github-sync.md` |
-| Agent Skills | `skills/` | 24 modular skills (`skillhub`, `telegram-premium-emoji`, `browser-automation`, `openhands-toolkit`, `venice-uncensored`, etc.) |
+| Agent Skills | `skills/` | Modular skills (`skillhub`, `telegram-premium-emoji`, `browser-automation`, `openhands-toolkit`, `venice-uncensored`, etc.) |
 | Federated Search v3 MCP | `mcp/search-v3/` | Async federated search engine & stdio MCP server (`search-v3-mcp`) |
 | SkillHub Catalog MCP | `mcp/skills-catalog/` | TypeScript skill index & discovery MCP (`skills-catalog-mcp`) |
 | AI Memory Guard | `mcp/ai-memory/` | Stdout JSON-RPC guard wrapper for `mcp-ai-memory` |
@@ -63,7 +63,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md) for detail
 ./deploy/install.sh
 
 # 2. Populate tokens in /etc/agy-telegram/bot.env (chmod 0600) and run pre-flight diagnostics
-/root/agy-stack/app/bin/agy-telegram --check
+agy-telegram --check
 
 # 3. Run test suites locally
 cargo test --manifest-path bot/Cargo.toml

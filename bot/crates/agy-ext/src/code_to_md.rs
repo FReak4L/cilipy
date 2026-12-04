@@ -788,13 +788,46 @@ fn render_tree(node: &TreeNode, prefix: &str, out: &mut String) {
     }
 }
 
-fn safe_fence(text: &str) -> &'static str {
-    if text.contains("````") {
-        "`````"
-    } else if text.contains("```") {
-        "````"
+fn safe_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+/// Format text as an inline code span safe for a GFM table cell (escapes `|`, flattens newlines,
+/// and picks a backtick delimiter longer than any contiguous backtick run inside the text).
+fn format_gfm_code_cell(text: &str) -> String {
+    let sanitized = text
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|");
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in sanitized.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    if sanitized.starts_with('`') || sanitized.ends_with('`') {
+        format!("{delim} {sanitized} {delim}")
     } else {
-        "```"
+        format!("{delim}{sanitized}{delim}")
     }
 }
 
@@ -1010,8 +1043,13 @@ pub async fn pack_to_markdown(opts: &PackOptions) -> Result<PackResult, String> 
         let lang_lbl = if e.lang.is_empty() { "-" } else { e.lang };
         let _ = writeln!(
             md,
-            "| `{}` | `{}` | `{}` | {} | {} | {} |",
-            e.folder, e.name, lang_lbl, e.lines_len, e.bytes_len, e.status
+            "| {} | {} | {} | {} | {} | {} |",
+            format_gfm_code_cell(&e.folder),
+            format_gfm_code_cell(&e.name),
+            format_gfm_code_cell(lang_lbl),
+            e.lines_len,
+            e.bytes_len,
+            e.status.replace('|', "\\|")
         );
     }
     let _ = writeln!(md);
@@ -1146,7 +1184,7 @@ fn validate_rel_unpack_path(raw: &str) -> Result<PathBuf, String> {
 
 fn line_num_prefix_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\d+\s\|\s?(.*)$").ok())
+    RE.get_or_init(|| Regex::new(r"^\s*(\d+)\s\|\s?(.*)$").ok())
         .as_ref()
 }
 
@@ -1155,8 +1193,37 @@ fn maybe_strip_line_numbers(code: &str) -> String {
         return code.to_string();
     };
     let lines: Vec<&str> = code.lines().collect();
-    let non_empty: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
-    if non_empty.is_empty() || !non_empty.iter().all(|l| re.is_match(l)) {
+    let mut parsed: Vec<(usize, usize)> = Vec::new();
+    for (idx, l) in lines.iter().enumerate() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let Some(cap) = re.captures(l) else {
+            return code.to_string();
+        };
+        let Ok(num) = cap.get(1).map(|m| m.as_str()).unwrap_or("").parse::<usize>() else {
+            return code.to_string();
+        };
+        parsed.push((idx + 1, num));
+    }
+    if parsed.is_empty() {
+        return code.to_string();
+    }
+    // Require genuine monotonic line numbering (not numeric pipe-delimited tables like `100 | Alice`):
+    // accept 1-based line indices, contiguous 1..=N over non-empty lines, or >=2 contiguous sliced lines.
+    let matches_line_idx = parsed.iter().all(|&(line_idx, num)| num == line_idx);
+    let matches_seq_from_one = parsed
+        .iter()
+        .enumerate()
+        .all(|(seq, &(_, num))| num == seq + 1);
+    let matches_contiguous_slice = parsed.len() >= 2 && {
+        let (first_idx, first_num) = parsed[0];
+        first_num >= 1
+            && parsed
+                .iter()
+                .all(|&(line_idx, num)| num == first_num + (line_idx - first_idx))
+    };
+    if !matches_line_idx && !matches_seq_from_one && !matches_contiguous_slice {
         return code.to_string();
     }
     let mut out = String::with_capacity(code.len());
@@ -1164,7 +1231,7 @@ fn maybe_strip_line_numbers(code: &str) -> String {
         if l.trim().is_empty() {
             out.push('\n');
         } else if let Some(cap) = re.captures(l) {
-            out.push_str(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+            out.push_str(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
             out.push('\n');
         }
     }
@@ -1176,77 +1243,272 @@ fn maybe_strip_line_numbers(code: &str) -> String {
 
 fn heading_file_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^#{2,4}\s+`([^`]+)`(?:\s*\(.*\))?\s*$").ok())
+    RE.get_or_init(|| Regex::new(r"^#{2,4}\s+`([^`]+)`(?:\s*\(.*\))?\s*:?\s*$").ok())
         .as_ref()
+}
+
+fn looks_like_file_path_inner(cand: &str, allow_spaces: bool) -> bool {
+    let s = cand.trim();
+    let bad_ws = if allow_spaces {
+        s.chars().any(|c| c.is_whitespace() && c != ' ')
+    } else {
+        s.chars().any(char::is_whitespace)
+    };
+    if s.is_empty()
+        || s.ends_with('/')
+        || bad_ws
+        || s.contains('=')
+        || s.contains("://")
+    {
+        return false;
+    }
+    if s.contains('/') || s.contains('\\') {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('.') {
+        return !rest.is_empty()
+            && !rest.starts_with('.')
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.') {
+        return !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    matches!(
+        s,
+        "Makefile" | "Dockerfile" | "Containerfile" | "Justfile" | "Procfile" | "LICENSE" | "README"
+    )
+}
+
+fn looks_like_file_path(cand: &str) -> bool {
+    looks_like_file_path_inner(cand, false)
+}
+
+fn extract_heading_path(trimmed: &str) -> Option<String> {
+    if let Some(re) = heading_file_re() {
+        if let Some(cap) = re.captures(trimmed) {
+            if let Some(m) = cap.get(1) {
+                let cand = m.as_str().trim();
+                if !cand.is_empty() && !cand.ends_with('/') {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("#### ")
+        .or_else(|| trimmed.strip_prefix("### "))
+        .or_else(|| trimmed.strip_prefix("## "))
+    {
+        let token = rest.trim().trim_end_matches(':').trim();
+        let first = token.split_whitespace().next().unwrap_or("");
+        let rest_after = token[first.len()..].trim();
+        let trailing_ok = rest_after.is_empty()
+            || (rest_after.starts_with('(') && rest_after.ends_with(')'));
+        if trailing_ok && looks_like_file_path(first) {
+            return Some(first.to_string());
+        }
+    }
+    let no_colon = trimmed.trim_end_matches(':').trim();
+    if no_colon.len() > 4 && no_colon.starts_with("**") && no_colon.ends_with("**") {
+        let inner = no_colon[2..no_colon.len() - 2].trim().trim_matches('`').trim();
+        if looks_like_file_path(inner) {
+            return Some(inner.to_string());
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["file:", "path:", "filepath:", "filename:"] {
+        if lower.starts_with(prefix) {
+            let val = trimmed[prefix.len()..].trim().trim_matches('`').trim_matches('*').trim();
+            if looks_like_file_path(val) {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Split fence info string into tokens while preserving spaces inside `"..."` / `'...'` values.
+fn split_fence_info_tokens(info: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in info.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && ch == '\\' {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'')
+            && (cur.is_empty() || cur.ends_with('=') || cur.ends_with(':'))
+        {
+            quote = Some(ch);
+            cur.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn strip_balanced_path_quotes(raw: &str) -> Option<(&str, bool)> {
+    let t = raw.trim();
+    for q in ['"', '\'', '`'] {
+        if let Some(rest) = t.strip_prefix(q) {
+            return rest.strip_suffix(q).map(|inner| (inner.trim(), true));
+        }
+    }
+    Some((t, false))
+}
+
+fn extract_fence_inline_path(info: &str) -> Option<String> {
+    if info.is_empty() {
+        return None;
+    }
+    let tokens = split_fence_info_tokens(info);
+    for tok in &tokens {
+        if let Some((k, v)) = tok.split_once('=') {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "file" | "path" | "filename" | "filepath"
+            ) {
+                let Some((clean, _)) = strip_balanced_path_quotes(v) else {
+                    continue;
+                };
+                if !clean.is_empty() && !clean.ends_with('/') {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    if let Some(first) = tokens.first() {
+        if let Some((lang, p)) = first.split_once(':') {
+            if let Some((clean_p, quoted)) = strip_balanced_path_quotes(p) {
+                if !lang.is_empty()
+                    && !lang.contains('/')
+                    && !lang.contains('.')
+                    && looks_like_file_path_inner(clean_p, quoted)
+                {
+                    return Some(clean_p.to_string());
+                }
+            }
+        }
+    }
+    if let Some(second) = tokens.get(1) {
+        if let Some((clean, quoted)) = strip_balanced_path_quotes(second) {
+            if !clean.contains(':') && looks_like_file_path_inner(clean, quoted) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Extract `(rel_path, file_content)` blocks from a Markdown bundle.
 pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
-    let h_re = heading_file_re();
+    let normalized = markdown
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut results = Vec::new();
     let mut pending_heading_path: Option<String> = None;
 
-    let lines: Vec<&str> = markdown.lines().collect();
+    let lines: Vec<&str> = normalized.lines().collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = line.trim();
 
-        // Check for file heading like: ### `src/main.rs`
-        if let Some(re) = h_re {
-            if let Some(cap) = re.captures(trimmed) {
-                if let Some(m) = cap.get(1) {
-                    let cand = m.as_str().trim();
-                    if !cand.ends_with('/') {
-                        pending_heading_path = Some(cand.to_string());
+        if leading_spaces <= 3 {
+            let after_indent = &line[leading_spaces..];
+            let fence_char = after_indent.as_bytes().first().copied();
+            if matches!(fence_char, Some(b'`') | Some(b'~')) {
+                let fc = fence_char.unwrap();
+                let fence_len = after_indent.bytes().take_while(|&b| b == fc).count();
+                let info = after_indent[fence_len..].trim();
+                let valid_fence = fence_len >= 3 && (fc == b'~' || !info.contains('`'));
+                if valid_fence {
+                    let inline_path = extract_fence_inline_path(info);
+                    let mut body_lines = Vec::new();
+                    i += 1;
+                    while i < lines.len() {
+                        let cur = lines[i];
+                        let cur_indent = cur.bytes().take_while(|&b| b == b' ').count();
+                        if cur_indent <= 3 {
+                            let cur_after = &cur[cur_indent..];
+                            let close_len = cur_after.bytes().take_while(|&b| b == fc).count();
+                            if close_len >= fence_len
+                                && cur_after[close_len..].trim().is_empty()
+                            {
+                                break;
+                            }
+                        }
+                        // CommonMark 0.31.2: strip up to opening fence's `leading_spaces` from each body line.
+                        let strip_n = cur.bytes().take(leading_spaces).take_while(|&b| b == b' ').count();
+                        body_lines.push(&cur[strip_n..]);
+                        i += 1;
                     }
+
+                    let chosen_path = inline_path.or_else(|| pending_heading_path.take());
+                    if let Some(path) = chosen_path {
+                        if info != "text" || path.contains('.') || path.contains('/') {
+                            let mut raw = body_lines.join("\n");
+                            raw.push('\n');
+                            results.push((path, maybe_strip_line_numbers(&raw)));
+                        }
+                    }
+                    pending_heading_path = None;
+                    i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
             }
         }
 
-        // Check for opening fence (3+ backticks)
-        let backticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-        if backticks >= 3 {
-            let info = trimmed[backticks..].trim();
-            // Optional inline path in fence info, e.g. ```rust src/main.rs or ```python:app.py
-            let inline_path = info
-                .split_whitespace()
-                .nth(1)
-                .map(|s| s.trim_matches('`').to_string())
-                .or_else(|| {
-                    info.split_once(':')
-                        .map(|(_, p)| p.trim().trim_matches('`').to_string())
-                });
-
-            let fence_end_prefix = "`".repeat(backticks);
-            let mut body_lines = Vec::new();
+        if let Some(cand) = extract_heading_path(trimmed) {
+            pending_heading_path = Some(cand);
             i += 1;
-            while i < lines.len() {
-                let cur = lines[i];
-                let cur_trim = cur.trim();
-                if cur_trim.len() >= backticks
-                    && cur_trim.bytes().all(|b| b == b'`')
-                    && cur_trim.starts_with(&fence_end_prefix)
-                {
-                    break;
-                }
-                body_lines.push(cur);
-                i += 1;
-            }
+            continue;
+        }
 
-            let chosen_path = inline_path.or_else(|| pending_heading_path.take());
-            if let Some(path) = chosen_path {
-                // Skip non-file tree/error preview blocks
-                if info != "text" || path.contains('.') || path.contains('/') {
-                    let mut raw = body_lines.join("\n");
-                    raw.push('\n');
-                    results.push((path, maybe_strip_line_numbers(&raw)));
-                }
-            }
-            pending_heading_path = None;
-        } else if trimmed.starts_with("> *Folder:") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+        let lower = trimmed.to_ascii_lowercase();
+        let is_rejected_label = lower.starts_with("file:")
+            || lower.starts_with("path:")
+            || lower.starts_with("filepath:")
+            || lower.starts_with("filename:")
+            || trimmed.starts_with("#### ")
+            || trimmed.starts_with("### ");
+        if is_rejected_label
+            || trimmed.starts_with("> *Folder:")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("# ")
+        {
             pending_heading_path = None;
         }
 
@@ -1616,12 +1878,15 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
         let start = line_no.saturating_sub(5).max(1);
         let end = (line_no + 4).min(lines.len());
         let lang = lang_for_path(&canon_cand);
-        let _ = writeln!(out, "#### `{file_raw}:{line_no}`\n```{lang}");
+        let mut snippet_body = String::new();
         for ln in start..=end {
             let marker = if ln == line_no { ">>>" } else { "   " };
-            let _ = writeln!(out, "{marker} {:>4} | {}", ln, lines[ln - 1]);
+            let _ = writeln!(snippet_body, "{marker} {:>4} | {}", ln, lines[ln - 1]);
         }
-        let _ = writeln!(out, "```\n");
+        let fence = safe_fence(&snippet_body);
+        let _ = writeln!(out, "#### `{file_raw}:{line_no}`\n{fence}{lang}");
+        out.push_str(&snippet_body);
+        let _ = writeln!(out, "{fence}\n");
         if seen.len() >= max_snippets {
             break;
         }
@@ -1725,14 +1990,28 @@ pub async fn verify_project(opts: &VerifyOptions) -> Result<VerifyResult, String
     let _ = writeln!(md, "|---|---|---:|---:|");
     for c in &checks {
         let st = if c.passed { "✅ PASS" } else { "❌ FAIL" };
-        let _ = writeln!(md, "| `{}` | {} | {} | {} ms |", c.command, st, c.exit_code, c.duration_ms);
+        let _ = writeln!(
+            md,
+            "| {} | {} | {} | {} ms |",
+            format_gfm_code_cell(&c.command),
+            st,
+            c.exit_code,
+            c.duration_ms
+        );
     }
     let _ = writeln!(md);
 
     if !all_passed {
         for c in checks.iter().filter(|c| !c.passed) {
-            let _ = writeln!(md, "## ❌ Failed Command: `{}` (exit {})\n", c.command, c.exit_code);
-            let _ = writeln!(md, "```text\n{}\n```\n", c.output.chars().take(12000).collect::<String>());
+            let _ = writeln!(
+                md,
+                "## ❌ Failed Command: {} (exit {})\n",
+                format_gfm_code_cell(&c.command),
+                c.exit_code
+            );
+            let truncated: String = c.output.chars().take(12000).collect();
+            let fence = safe_fence(&truncated);
+            let _ = writeln!(md, "{fence}text\n{truncated}\n{fence}\n");
             let snippets = extract_error_snippets(&opts.project_dir, &c.output, 10);
             if !snippets.is_empty() {
                 let _ = writeln!(md, "### 🔍 Source Context Around Errors\n{snippets}");
@@ -2002,5 +2281,74 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z1:
             .await
             .expect("broken nested python file must be flagged");
         assert!(err.contains("broken.py") && err.contains("syntax error"), "got: {err}");
+    }
+
+    #[test]
+    fn resilient_markdown_parser_and_fence_safety() {
+        let nested_six = "`````\ninner\n`````";
+        assert_eq!(safe_fence(nested_six), "``````");
+        assert_eq!(format_gfm_code_cell("find . | xargs php -l"), "`find . \\| xargs php -l`");
+        assert_eq!(format_gfm_code_cell("echo `hi`"), "`` echo `hi` ``");
+
+        let md = concat!(
+            "\u{feff}",
+            "### src/app.rs\r\n",
+            "~~~rust\r\n",
+            "fn main() {}\r\n",
+            "~~~\r\n\r\n",
+            "**config/data.txt**:\r\n",
+            "```text\r\n",
+            "100 | Alice\r\n",
+            "200 | Bob\r\n",
+            "```\r\n\r\n",
+            "File: `scripts/run.sh`\r\n",
+            "```bash\r\n",
+            "   1 | #!/usr/bin/env bash\r\n",
+            "   2 | echo ok\r\n",
+            "```\r\n\r\n",
+            "```rust edition:2021\r\n",
+            "// should NOT be treated as a file path\r\n",
+            "```\r\n\r\n",
+            "```python file=\"pkg/my tool.py\"\r\n",
+            "x = 1\r\n",
+            "```\r\n\r\n",
+            "### pkg/indented.py\r\n",
+            "  ~~~python\r\n",
+            "  value = 1\r\n",
+            "    nested = 2\r\n",
+            "  ~~~\r\n",
+        );
+        let parsed = parse_markdown_files(md);
+        assert_eq!(parsed.len(), 5, "parsed={parsed:?}");
+        assert_eq!(parsed[0], ("src/app.rs".to_string(), "fn main() {}\n".to_string()));
+        assert_eq!(
+            parsed[1],
+            ("config/data.txt".to_string(), "100 | Alice\n200 | Bob\n".to_string()),
+            "numeric pipe table must NOT have numbers stripped"
+        );
+        assert_eq!(
+            parsed[2],
+            ("scripts/run.sh".to_string(), "#!/usr/bin/env bash\necho ok\n".to_string()),
+            "monotonic 1..N line numbers must be stripped"
+        );
+        assert_eq!(parsed[3], ("pkg/my tool.py".to_string(), "x = 1\n".to_string()));
+        assert_eq!(
+            parsed[4],
+            ("pkg/indented.py".to_string(), "value = 1\n  nested = 2\n".to_string()),
+            "opening fence indentation must be stripped per CommonMark"
+        );
+        assert_eq!(
+            extract_fence_inline_path("python file=pkg/it's.py linenos=true"),
+            Some("pkg/it's.py".to_string())
+        );
+        assert_eq!(
+            extract_fence_inline_path("python:\"pkg/my tool.py\""),
+            Some("pkg/my tool.py".to_string())
+        );
+        let unclosed_md = "### src/original.py\n```python:\"pkg/my tool.py\nx = 2\n```\n";
+        assert_eq!(
+            parse_markdown_files(unclosed_md),
+            vec![("src/original.py".to_string(), "x = 2\n".to_string())]
+        );
     }
 }

@@ -66,6 +66,43 @@ pub struct EditHistory {
     modified: StdMutex<BTreeSet<String>>,
 }
 
+/// Normalize equivalent destination paths (e.g. `a.rs`, `sub/../a.rs`, or `/repo/link/new/a.rs`
+/// before `new/` exists) to a single stable identity key by canonicalizing the deepest existing
+/// ancestor directory while preserving missing intermediate segments and the final path component
+/// (keeping final-symlink write semantics intact).
+pub fn normalize_destination_key(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let Some(mut cur) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if !cur.as_os_str().is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(cur) {
+                let mut out = canon;
+                for part in tail.into_iter().rev() {
+                    out.push(part);
+                }
+                out.push(file_name);
+                return out;
+            }
+        }
+        match cur.file_name() {
+            Some(seg) => {
+                tail.push(seg.to_os_string());
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 impl EditHistory {
     pub fn new() -> Self {
         Self::default()
@@ -73,9 +110,10 @@ impl EditHistory {
 
     /// Snapshot the current file bytes (or `None` if absent) before a write/patch/insert.
     pub fn record_before_write(&self, path: &Path) {
-        let prev = match std::fs::symlink_metadata(path) {
+        let key = normalize_destination_key(path);
+        let prev = match std::fs::symlink_metadata(&key) {
             Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                match std::fs::read(path) {
+                match std::fs::read(&key) {
                     Ok(bytes) => Some(bytes),
                     Err(_) => return, // refuse to record a false `None` snapshot that would delete the file on undo
                 }
@@ -85,25 +123,42 @@ impl EditHistory {
             Err(_) => return,
         };
         if let Ok(mut map) = self.stacks.lock() {
-            let stack = map.entry(path.to_path_buf()).or_default();
+            let stack = map.entry(key.clone()).or_default();
             stack.push(prev);
             if stack.len() > MAX_UNDO_SNAPSHOTS_PER_FILE {
                 stack.remove(0);
             }
         }
         if let Ok(mut mods) = self.modified.lock() {
-            mods.insert(path.display().to_string());
+            mods.insert(key.display().to_string());
+        }
+    }
+
+    /// Record an explicit pre-write byte snapshot (used by two-phase atomic `multi_edit` only
+    /// once the entire batch has committed, so rolled-back batches never pollute undo history).
+    pub fn record_prior_bytes(&self, path: &Path, prior: Vec<u8>) {
+        let key = normalize_destination_key(path);
+        if let Ok(mut map) = self.stacks.lock() {
+            let stack = map.entry(key.clone()).or_default();
+            stack.push(Some(prior));
+            if stack.len() > MAX_UNDO_SNAPSHOTS_PER_FILE {
+                stack.remove(0);
+            }
+        }
+        if let Ok(mut mods) = self.modified.lock() {
+            mods.insert(key.display().to_string());
         }
     }
 
     /// Undo the most recent edit to `path`, restoring previous content or removing a newly created file.
     pub fn undo_last(&self, path: &Path) -> Result<String, String> {
+        let key = normalize_destination_key(path);
         let prev = {
             let mut map = self
                 .stacks
                 .lock()
                 .map_err(|_| "Error: edit history lock poisoned".to_string())?;
-            let Some(stack) = map.get_mut(path) else {
+            let Some(stack) = map.get_mut(&key) else {
                 return Err(format!(
                     "Error: no edit history recorded for {} in this turn.",
                     path.display()
@@ -120,9 +175,9 @@ impl EditHistory {
 
         match prev {
             Some(old_bytes) => {
-                std::fs::write(path, &old_bytes).map_err(|e| {
+                std::fs::write(&key, &old_bytes).map_err(|e| {
                     if let Ok(mut map) = self.stacks.lock() {
-                        map.entry(path.to_path_buf())
+                        map.entry(key.clone())
                             .or_default()
                             .push(Some(old_bytes.clone()));
                     }
@@ -137,10 +192,10 @@ impl EditHistory {
                 ))
             }
             None => {
-                if path.exists() {
-                    std::fs::remove_file(path).map_err(|e| {
+                if key.exists() {
+                    std::fs::remove_file(&key).map_err(|e| {
                         if let Ok(mut map) = self.stacks.lock() {
-                            map.entry(path.to_path_buf()).or_default().push(None);
+                            map.entry(key.clone()).or_default().push(None);
                         }
                         format!("Error removing newly created {}: {e}", path.display())
                     })?;
@@ -198,7 +253,7 @@ impl TaskTracker {
         Self::default()
     }
 
-    /// Execute a `task_tracker` tool call (`command`: `"view"` | `"plan"` | `"update"`).
+    /// Execute a `task_tracker` tool call (`command`: `"view"` | `"plan"` | `"add"` | `"update"` | `"remove"`).
     pub fn handle_command(&self, args: &Value) -> String {
         let cmd = args
             .get("command")
@@ -214,15 +269,28 @@ impl TaskTracker {
                     return "Error: 'task_list' array is required for task_tracker(command='plan')."
                         .to_string();
                 };
-                let mut next = Vec::with_capacity(arr.len().min(30));
-                for (idx, item) in arr.iter().take(30).enumerate() {
-                    let id = item
+                let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for item in arr.iter().take(30) {
+                    let title = item.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    if title.is_empty() {
+                        continue;
+                    }
+                    if let Some(eid) = item
                         .get("id")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("T{}", idx + 1));
+                    {
+                        if !seen_ids.insert(eid.to_string()) {
+                            return format!(
+                                "Error: duplicate task id '{eid}' in task_list; every task id must be unique."
+                            );
+                        }
+                    }
+                }
+                let mut next = Vec::with_capacity(arr.len().min(30));
+                let mut auto_k = 1usize;
+                for item in arr.iter().take(30) {
                     let title = item
                         .get("title")
                         .and_then(Value::as_str)
@@ -232,6 +300,22 @@ impl TaskTracker {
                     if title.is_empty() {
                         continue;
                     }
+                    let id = if let Some(eid) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        eid.to_string()
+                    } else {
+                        while seen_ids.contains(&format!("T{auto_k}")) {
+                            auto_k += 1;
+                        }
+                        let gen_id = format!("T{auto_k}");
+                        seen_ids.insert(gen_id.clone());
+                        auto_k += 1;
+                        gen_id
+                    };
                     let status = item
                         .get("status")
                         .and_then(Value::as_str)
@@ -256,11 +340,72 @@ impl TaskTracker {
                 }
                 self.render()
             }
+            "add" => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if title.is_empty() {
+                    return "Error: 'title' is required for task_tracker(command='add').".to_string();
+                }
+                let explicit_id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let status = args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(normalize_task_status)
+                    .unwrap_or("todo")
+                    .to_string();
+                let notes = args
+                    .get("notes")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Ok(mut guard) = self.items.lock() {
+                    if guard.len() >= 30 {
+                        return "Error: task tracker limit (30 tasks) reached; remove completed items first."
+                            .to_string();
+                    }
+                    let id = if let Some(eid) = explicit_id {
+                        if guard.iter().any(|t| t.id == eid) {
+                            return format!(
+                                "Error: task id '{eid}' already exists; use command='update' or choose a new id."
+                            );
+                        }
+                        eid
+                    } else {
+                        let mut k = guard.len() + 1;
+                        while guard.iter().any(|t| t.id == format!("T{k}")) {
+                            k += 1;
+                        }
+                        format!("T{k}")
+                    };
+                    guard.push(TaskItem {
+                        id,
+                        title: title.to_string(),
+                        status,
+                        notes,
+                    });
+                }
+                self.render()
+            }
             "update" => {
                 let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
                 if id.is_empty() {
                     return "Error: 'id' is required for task_tracker(command='update').".to_string();
                 }
+                let new_title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let new_status = args
                     .get("status")
                     .and_then(Value::as_str)
@@ -273,6 +418,9 @@ impl TaskTracker {
                 let mut found = false;
                 if let Ok(mut guard) = self.items.lock() {
                     if let Some(it) = guard.iter_mut().find(|t| t.id == id) {
+                        if let Some(t) = new_title {
+                            it.title = t;
+                        }
                         if let Some(st) = new_status {
                             it.status = st.to_string();
                         }
@@ -287,10 +435,33 @@ impl TaskTracker {
                 }
                 self.render()
             }
+            "remove" | "delete" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() {
+                    return "Error: 'id' is required for task_tracker(command='remove').".to_string();
+                }
+                let mut removed = false;
+                if let Ok(mut guard) = self.items.lock() {
+                    let before = guard.len();
+                    guard.retain(|t| t.id != id);
+                    removed = guard.len() < before;
+                }
+                if !removed {
+                    return format!("Error: task id '{id}' not found. Call view to inspect IDs.");
+                }
+                self.render()
+            }
             other => format!(
-                "Error: unknown task_tracker command '{other}' (use 'view', 'plan', or 'update')."
+                "Error: unknown task_tracker command '{other}' (use 'view', 'plan', 'add', 'update', or 'remove')."
             ),
         }
+    }
+
+    /// Return `(done_count, total_count)` for HUD telemetry.
+    pub fn counts(&self) -> (usize, usize) {
+        let items = self.items.lock().map(|g| g.clone()).unwrap_or_default();
+        let done = items.iter().filter(|t| t.status == "done").count();
+        (done, items.len())
     }
 
     pub fn render(&self) -> String {
@@ -773,7 +944,7 @@ pub async fn run_git_ops(
     can_exec: bool,
 ) -> String {
     let act = action.trim().to_ascii_lowercase();
-    let is_write = matches!(act.as_str(), "checkpoint" | "restore");
+    let is_write = matches!(act.as_str(), "checkpoint" | "restore" | "restore_checkpoint");
     if is_write && !can_exec {
         return format!(
             "Permission denied: git_ops action '{act}' requires sandbox_exec or root_access."
@@ -810,7 +981,57 @@ pub async fn run_git_ops(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("openhands-checkpoint");
-            format!("git stash push -u -m {}", shell_quote(msg))
+            format!(
+                "set -e; \
+                 repo_top=\"$(git rev-parse --show-toplevel)\"; \
+                 cd \"$repo_top\"; \
+                 st=\"$(git status --porcelain)\"; \
+                 if [ -z \"$st\" ]; then \
+                   echo 'No local changes to checkpoint.'; \
+                   exit 0; \
+                 fi; \
+                 head_oid=\"$(git rev-parse --verify HEAD)\"; \
+                 idx_path=\"$(git rev-parse --git-path index)\"; \
+                 idx_tree=\"$(git write-tree)\"; \
+                 idx_commit=\"$(git commit-tree \"$idx_tree\" -p \"$head_oid\" -m 'index on checkpoint')\"; \
+                 tmp_idx=\"$(mktemp)\"; \
+                 trap 'rm -f \"$tmp_idx\"' EXIT; \
+                 GIT_INDEX_FILE=\"$tmp_idx\" git read-tree --empty; \
+                 git ls-files --others --exclude-standard -z | xargs -0 -r env GIT_INDEX_FILE=\"$tmp_idx\" git update-index --add --; \
+                 untr_tree=\"$(GIT_INDEX_FILE=\"$tmp_idx\" git write-tree)\"; \
+                 untr_commit=\"$(git commit-tree \"$untr_tree\" -m 'untracked files on checkpoint')\"; \
+                 cp \"$idx_path\" \"$tmp_idx\"; \
+                 GIT_INDEX_FILE=\"$tmp_idx\" git add -u; \
+                 wt_tree=\"$(GIT_INDEX_FILE=\"$tmp_idx\" git write-tree)\"; \
+                 stash_oid=\"$(git commit-tree \"$wt_tree\" -p \"$head_oid\" -p \"$idx_commit\" -p \"$untr_commit\" -m {qmsg})\"; \
+                 git stash store -m {qmsg} \"$stash_oid\"; \
+                 echo \"Checkpoint saved (working tree & index untouched): $stash_oid\"",
+                qmsg = shell_quote(msg)
+            )
+        }
+        "list_checkpoints" => "git stash list --max-count=20".to_string(),
+        "restore_checkpoint" => {
+            let target_ref = args
+                .get("ref")
+                .or_else(|| args.get("stash"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stash@{0}");
+            let valid_stash_ref = target_ref
+                .strip_prefix("stash@{")
+                .and_then(|r| r.strip_suffix('}'))
+                .is_some_and(|digits| !digits.is_empty() && digits.len() <= 4 && digits.bytes().all(|b| b.is_ascii_digit()));
+            let valid_sha = (7..=40).contains(&target_ref.len())
+                && target_ref.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_stash_ref && !valid_sha {
+                return format!(
+                    "Error: invalid checkpoint ref '{target_ref}' (use 'stash@{{N}}' or a commit SHA)."
+                );
+            }
+            let pop = args.get("pop").and_then(Value::as_bool).unwrap_or(false);
+            let subcmd = if pop { "pop" } else { "apply" };
+            format!("git stash {subcmd} --index {}", shell_quote(target_ref))
         }
         "restore" => {
             let Some(p) = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -820,7 +1041,7 @@ pub async fn run_git_ops(
         }
         other => {
             return format!(
-                "Error: unknown git_ops action '{other}' (use status|diff|log|branch|checkpoint|restore)."
+                "Error: unknown git_ops action '{other}' (use status|diff|log|branch|checkpoint|list_checkpoints|restore_checkpoint|restore)."
             );
         }
     };
@@ -965,5 +1186,185 @@ mod tests {
         let s2 = find_symbols(dir.path(), None, Some("*.py"), 50);
         assert!(s2.contains("class DataLoader"), "got: {s2}");
         assert!(s2.contains("def compute_score"), "got: {s2}");
+    }
+
+    #[test]
+    fn task_tracker_supports_incremental_add_remove_and_counts() {
+        let tt = TaskTracker::new();
+        assert_eq!(tt.counts(), (0, 0));
+        let out1 = tt.handle_command(&json!({ "command": "add", "title": "Read code" }));
+        assert!(out1.contains("`T1`: Read code"), "got: {out1}");
+        let out2 = tt.handle_command(&json!({
+            "command": "add",
+            "id": "T2",
+            "title": "Run tests",
+            "status": "in_progress"
+        }));
+        assert!(out2.contains("[~] `T2`: Run tests"), "got: {out2}");
+        assert_eq!(tt.counts(), (0, 2));
+        let dup = tt.handle_command(&json!({ "command": "add", "id": "T2", "title": "Dup" }));
+        assert!(dup.contains("already exists"), "got: {dup}");
+        tt.handle_command(&json!({ "command": "update", "id": "T1", "status": "done" }));
+        assert_eq!(tt.counts(), (1, 2));
+        let rem = tt.handle_command(&json!({ "command": "remove", "id": "T2" }));
+        assert!(!rem.contains("`T2`"), "got: {rem}");
+        assert_eq!(tt.counts(), (1, 1));
+        let dup_plan = tt.handle_command(&json!({
+            "command": "plan",
+            "task_list": [
+                { "id": "T1", "title": "First" },
+                { "id": "T1", "title": "Collision" }
+            ]
+        }));
+        assert!(dup_plan.contains("duplicate task id"), "got: {dup_plan}");
+        assert_eq!(tt.counts(), (1, 1));
+        let mixed = tt.handle_command(&json!({
+            "command": "plan",
+            "task_list": [
+                { "id": "T2", "title": "Explicit two" },
+                { "title": "Auto one" }
+            ]
+        }));
+        assert!(mixed.contains("`T2`: Explicit two") && mixed.contains("`T1`: Auto one"), "got: {mixed}");
+    }
+
+    #[tokio::test]
+    async fn git_ops_checkpoint_preserves_working_tree_and_restores() {
+        let dir = TempDir::new().unwrap();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
+        run(&["add", "app.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.path().join("staged.txt"), "s1\n").unwrap();
+        run(&["add", "staged.txt"]);
+        std::fs::write(dir.path().join("app.txt"), "v2\n").unwrap();
+        std::fs::write(dir.path().join("scratch.txt"), "untracked\n").unwrap();
+
+        let cp_out = run_git_ops(
+            "checkpoint",
+            &json!({ "message": "before-refactor" }),
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
+        assert!(cp_out.contains("working tree & index untouched"), "got: {cp_out}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v2\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "untracked\n");
+
+        let list_out = run_git_ops("list_checkpoints", &json!({}), dir.path(), dir.path(), true, true).await;
+        assert!(list_out.contains("before-refactor"), "got: {list_out}");
+
+        let denied = run_git_ops(
+            "restore_checkpoint",
+            &json!({ "ref": "stash@{0}" }),
+            dir.path(),
+            dir.path(),
+            false,
+            false,
+        )
+        .await;
+        assert!(denied.contains("Permission denied"), "got: {denied}");
+
+        let bad_ref = run_git_ops(
+            "restore_checkpoint",
+            &json!({ "ref": "stash@{0}; id" }),
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
+        assert!(bad_ref.contains("invalid checkpoint ref"), "got: {bad_ref}");
+
+        run(&["reset", "--hard", "HEAD", "-q"]);
+        let _ = std::fs::remove_file(dir.path().join("scratch.txt"));
+        let rest_out = run_git_ops(
+            "restore_checkpoint",
+            &json!({ "ref": "stash@{0}" }),
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
+        assert!(!rest_out.contains("Error:"), "got: {rest_out}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v2\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "untracked\n");
+        let cached_diff = std::process::Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&cached_diff.stdout).contains("staged.txt"));
+
+        // Checkpoint called from a subdirectory MUST still capture root-level untracked files
+        let subdir = dir.path().join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(dir.path().join("root_notes.txt"), "root-untracked\n").unwrap();
+        let sub_cp = run_git_ops(
+            "checkpoint",
+            &json!({ "message": "from-subdir" }),
+            &subdir,
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
+        assert!(sub_cp.contains("Checkpoint saved"), "got: {sub_cp}");
+        std::fs::remove_file(dir.path().join("root_notes.txt")).unwrap();
+        run(&["reset", "--hard", "HEAD", "-q"]);
+        let _ = std::fs::remove_file(dir.path().join("scratch.txt"));
+        let sub_rest = run_git_ops(
+            "restore_checkpoint",
+            &json!({ "ref": "stash@{0}" }),
+            &subdir,
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
+        assert!(!sub_rest.contains("Error:"), "got: {sub_rest}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("root_notes.txt")).unwrap(),
+            "root-untracked\n"
+        );
+
+        let non_git = TempDir::new().unwrap();
+        let ng_out = run_git_ops("checkpoint", &json!({}), non_git.path(), non_git.path(), true, true).await;
+        assert!(!ng_out.contains("No local changes"), "got: {ng_out}");
+    }
+
+    #[test]
+    fn edit_history_normalizes_equivalent_paths_for_undo() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let direct = dir.path().join("a.rs");
+        let aliased = sub.join("..").join("a.rs");
+        std::fs::write(&direct, "A0\n").unwrap();
+
+        let hist = EditHistory::new();
+        hist.record_before_write(&aliased);
+        std::fs::write(&direct, "A1\n").unwrap();
+        hist.record_prior_bytes(&direct, b"A1\n".to_vec());
+        std::fs::write(&direct, "A2\n").unwrap();
+
+        assert!(hist.undo_last(&aliased).is_ok());
+        assert_eq!(std::fs::read_to_string(&direct).unwrap(), "A1\n");
+        assert!(hist.undo_last(&direct).is_ok());
+        assert_eq!(std::fs::read_to_string(&direct).unwrap(), "A0\n");
     }
 }
