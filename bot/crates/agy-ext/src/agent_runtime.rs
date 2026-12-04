@@ -316,7 +316,15 @@ pub struct ToolObsMeta {
 }
 
 fn is_untrusted_tool_name(name: &str) -> bool {
-    matches!(name, "web_search" | "fetch_url" | "call_mcp_tool")
+    matches!(
+        name,
+        "web_search"
+            | "fetch_url"
+            | "call_mcp_tool"
+            | "skillhub_search"
+            | "skillhub_catalog"
+            | "skillhub_get"
+    )
 }
 
 /// Per-turn mutable runtime state shared across tool invocations & `execute_code` RPC calls.
@@ -1483,9 +1491,27 @@ fn resolve_tool_path(
     }
 
     // For write_file on not-yet-existing targets, canonicalize the deepest existing ancestor.
+    // Check `symlink_metadata` BEFORE walking up so a dangling symlink inside the workspace
+    // (where `Path::exists()` returns false) can never bypass workspace confinement (CWE-22).
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Permission denied: refusing to write through symlink {} (requires root_access)",
+                candidate.display()
+            ));
+        }
+    }
     let mut probe = candidate.as_path();
     let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
     while !probe.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(probe) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Permission denied: refusing to traverse dangling symlink {} (requires root_access)",
+                    probe.display()
+                ));
+            }
+        }
         if let Some(name) = probe.file_name() {
             suffix_parts.push(name.to_os_string());
         } else {
@@ -5141,8 +5167,11 @@ async fn execute_core_agent_tool(
             // Untrusted third-party GitHub repo content taints the turn (CWE-1427 defense).
             state.mark_tainted();
             match crate::skill_hub::call_hub_tool(&cfg.state_dir, name, args).await {
-                Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
-                Err(e) => format!("Error: {}", compact_tool_output(&e, active_tool_output_cap())),
+                Ok(s) => state.compact_output_async(s, active_tool_output_cap(), name, true).await,
+                Err(e) => format!(
+                    "Error: {}",
+                    state.compact_output_async(e, active_tool_output_cap(), name, true).await
+                ),
             }
         }
 
