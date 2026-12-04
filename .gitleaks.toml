@@ -12,9 +12,13 @@ paths = [
 ]
 
 [[allowlists]]
-description = "Telegram emoji pack metadata shortcodes under JSON 'key' field (generic-api-key only)"
+description = "Telegram emoji pack metadata shortcodes under JSON 'key' field (generic-api-key only, scoped to emoji catalog JSONs)"
+condition = "AND"
 rules = ["generic-api-key"]
+paths = [
+  '''(^|/)skills/telegram-premium-emoji/.*\.json$''',
+]
 regexTarget = "line"
 regexes = [
-  '''"key":\s*"[a-z0-9]+(?:_[a-z0-9]+)+"''',
+  '''^\s*"key":\s*"[a-z0-9]+(?:_[a-z0-9]+)+",?\s*$''',
 ]

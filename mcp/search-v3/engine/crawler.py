@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -183,7 +184,9 @@ class KatanaPipeline:
         self.timeout_seconds = timeout_seconds
         self.enrich_metadata = enrich_metadata
         self.allowed_domains = {
-            d.strip().lower().lstrip(".") for d in (allowed_domains or []) if d.strip()
+            cleaned
+            for d in (allowed_domains or [])
+            if (cleaned := d.strip().lower().strip("."))
         }
 
     def _filter_in_scope(self, urls: Iterable[str]) -> list[str]:
@@ -258,11 +261,22 @@ class KatanaPipeline:
                     "proxies": proxies,
                     "timeout": 10.0,
                     "allow_redirects": False,
+                    "trust_env": False,
                 }
+                curl_opts: dict[Any, Any] = {}
+                if not effective_proxy:
+                    if CurlOpt is None:
+                        return
+                    # Explicit empty CURLOPT_PROXY + CURLOPT_NOPROXY disables libcurl env proxies
+                    # even on curl-cffi versions predating upstream PR #867 where trust_env=False was ignored.
+                    curl_opts[CurlOpt.PROXY] = ""
+                    curl_opts[CurlOpt.NOPROXY] = ""
                 if resolve_entries:
                     if CurlOpt is None:
                         return
-                    session_kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve_entries}
+                    curl_opts[CurlOpt.RESOLVE] = resolve_entries
+                if curl_opts:
+                    session_kwargs["curl_options"] = curl_opts
                 async with AsyncSession(**session_kwargs) as session:
                     rem = max(0.2, deadline - asyncio.get_running_loop().time())
                     resp = await asyncio.wait_for(session.get(safe_url, stream=True), timeout=rem)
@@ -300,7 +314,54 @@ class KatanaPipeline:
             return []
 
         records: list[CrawlResult] = []
-        if self.binary_path:
+        # External Katana binary is disabled by default because it performs its own outbound DNS/HTTP.
+        # Operators enabling SEARCH_V3_ALLOW_KATANA_BINARY=1 MUST enforce network-level egress controls
+        # (firewall, dedicated netns, or public-IP-pinning proxy) blocking private/loopback/link-local ranges.
+        allow_katana_bin = os.environ.get("SEARCH_V3_ALLOW_KATANA_BINARY") == "1"
+        use_katana = bool(self.binary_path and allow_katana_bin)
+        clean_proxy: str | None = None
+        if proxy_url:
+            cand_proxy = proxy_url.strip()
+            p_parsed = urlparse(cand_proxy)
+            if cand_proxy.startswith("-"):
+                raise ValueError(f"Unsafe proxy_url starting with '-': {proxy_url!r}")
+            if p_parsed.scheme.lower() in ("http", "https", "socks5", "socks5h"):
+                clean_proxy = cand_proxy
+            elif use_katana:
+                # Pool may supply socks4/socks4a which Katana cannot safely consume; fall back
+                # to direct DNS-pinned schema extraction without aborting search results.
+                logger.warning(
+                    "[tier-4:katana] Unsupported proxy scheme '%s' for Katana; falling back to direct DNS-pinned schema extraction.",
+                    p_parsed.scheme,
+                )
+                use_katana = False
+
+        if use_katana and self.binary_path:
+            from mcp_server.fetcher import (  # noqa: PLC0415
+                FetchError,
+                validate_public_url_resolved,
+            )
+
+            # Pre-validate every seed URL against public IPs before invoking external katana,
+            # and restrict Katana strictly to validated exact hostnames (no wildcard subdomains).
+            verified_seeds: list[str] = []
+            exact_hosts: set[str] = set()
+            for seed in scoped_urls:
+                try:
+                    safe_seed, _ = await asyncio.wait_for(
+                        validate_public_url_resolved(seed),
+                        timeout=3.0,
+                    )
+                    verified_seeds.append(safe_seed)
+                    sh = (urlparse(safe_seed).hostname or "").strip().lower().strip(".")
+                    if sh:
+                        exact_hosts.add(sh)
+                except (FetchError, asyncio.TimeoutError) as exc:
+                    logger.debug("[tier-4:katana] Skipping unverified seed %s: %s", seed, exc)
+
+            if not verified_seeds:
+                return []
+
             cmd: list[str] = [
                 self.binary_path,
                 "-silent",
@@ -308,6 +369,7 @@ class KatanaPipeline:
                 "-tlsi",
                 "-jc",
                 "-fx",
+                "-dr",
                 "-d",
                 str(self.depth),
                 "-rl",
@@ -315,27 +377,72 @@ class KatanaPipeline:
                 "-c",
                 str(self.concurrency),
             ]
-            if proxy_url:
-                cmd.extend(["-proxy", proxy_url])
+            for host_exact in sorted(exact_hosts):
+                bracketed = f"[{host_exact}]" if ":" in host_exact else host_exact
+                escaped = re.escape(bracketed)
+                cmd.extend(["-cs", rf"^https?://{escaped}(:[0-9]+)?(/|$)"])
+            if clean_proxy:
+                cmd.extend(["-proxy", clean_proxy])
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
             )
-            stdin_payload = ("\n".join(scoped_urls) + "\n").encode("utf-8")
+            stdin_payload = ("\n".join(verified_seeds) + "\n").encode("utf-8")
+            max_stdout_bytes = 10 * 1024 * 1024
+            chunks: list[bytes] = []
+            total_out = 0
+
+            async def _run_bounded() -> bytes:
+                nonlocal total_out
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.write(stdin_payload)
+                        await proc.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        logger.debug("[tier-4:katana] subprocess closed stdin before drain completed.")
+                    finally:
+                        proc.stdin.close()
+                if proc.stdout is not None:
+                    while True:
+                        chunk = await proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        if total_out + len(chunk) > max_stdout_bytes:
+                            rem = max_stdout_bytes - total_out
+                            if rem > 0:
+                                chunks.append(chunk[:rem])
+                            proc.kill()
+                            break
+                        chunks.append(chunk)
+                        total_out += len(chunk)
+                await proc.wait()
+                return b"".join(chunks)
+
             try:
-                stdout_bytes, _ = await asyncio.wait_for(
-                    proc.communicate(input=stdin_payload),
+                stdout_bytes = await asyncio.wait_for(
+                    _run_bounded(),
                     timeout=self.timeout_seconds,
                 )
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
                 stdout_bytes = b""
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+
+            max_validated_records = 200
+            host_validation_cache: dict[tuple[str, str, int], bool] = {}
+            val_deadline = asyncio.get_running_loop().time() + min(15.0, float(self.timeout_seconds))
 
             for raw_line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
+                if len(records) >= max_validated_records:
+                    break
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -352,6 +459,31 @@ class KatanaPipeline:
                 )
                 endpoint = str(req_obj.get("endpoint") or obj.get("endpoint") or "")
                 if not endpoint:
+                    continue
+                if not self._filter_in_scope([endpoint]):
+                    continue
+                ep_parsed = urlparse(endpoint)
+                ep_host = (ep_parsed.hostname or "").strip().lower().strip(".")
+                if ep_host not in exact_hosts:
+                    continue
+                ep_port = ep_parsed.port or (443 if ep_parsed.scheme == "https" else 80)
+                cache_key = (ep_parsed.scheme.lower(), ep_host, ep_port)
+                allowed = host_validation_cache.get(cache_key)
+                if allowed is None:
+                    rem_val = val_deadline - asyncio.get_running_loop().time()
+                    if rem_val <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(
+                            validate_public_url_resolved(endpoint),
+                            timeout=min(3.0, rem_val),
+                        )
+                        allowed = True
+                    except (FetchError, asyncio.TimeoutError) as exc:
+                        logger.debug("[tier-4:katana] Dropping blocked endpoint %s: %s", endpoint, exc)
+                        allowed = False
+                    host_validation_cache[cache_key] = allowed
+                if not allowed:
                     continue
 
                 raw_body = str(resp_obj.get("body") or "")

@@ -309,6 +309,40 @@ async fn handle_mcp_post_inner(
     let negotiated_ver = hdr_ver.unwrap_or("2025-11-25").to_string();
 
     if let Some(arr) = body.as_array() {
+        const MAX_JSONRPC_BATCH: usize = 32;
+        if arr.len() > MAX_JSONRPC_BATCH {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("JSON-RPC batch size {} exceeds maximum of {MAX_JSONRPC_BATCH}", arr.len())
+                    }
+                })),
+            )
+                .into_response();
+        }
+        let extra_cost = arr.len().saturating_sub(1) as u32;
+        if extra_cost > 0 {
+            let rl_ip = rt.guard.ip_limiter.check(client_ip.clone(), extra_cost);
+            if !rl_ip.allowed {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": "rate_limited", "retry_after": rl_ip.retry_after_secs})),
+                )
+                    .into_response();
+            }
+            let rl_key = rt.guard.key_limiter.check(principal.principal_id.clone(), extra_cost);
+            if !rl_key.allowed {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": "key_rate_limited", "retry_after": rl_key.retry_after_secs})),
+                )
+                    .into_response();
+            }
+        }
         let mut responses = Vec::new();
         for item in arr {
             if let Some((resp_val, sid)) =
@@ -537,12 +571,56 @@ async fn handle_legacy_messages(
         .map(|e| e.0 .0)
         .unwrap_or_else(|| "127.0.0.1".to_string());
     if let Some(arr) = body.as_array() {
+        const MAX_JSONRPC_BATCH: usize = 32;
+        if arr.len() > MAX_JSONRPC_BATCH {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("JSON-RPC batch size {} exceeds maximum of {MAX_JSONRPC_BATCH}", arr.len())
+                    }
+                })),
+            )
+                .into_response();
+        }
+        let extra_cost = arr.len().saturating_sub(1) as u32;
+        if extra_cost > 0 {
+            let rl_ip = rt.guard.ip_limiter.check(client_ip.clone(), extra_cost);
+            if !rl_ip.allowed {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": "rate_limited", "retry_after": rl_ip.retry_after_secs})),
+                )
+                    .into_response();
+            }
+            let rl_key = rt.guard.key_limiter.check(principal.principal_id.clone(), extra_cost);
+            if !rl_key.allowed {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": "key_rate_limited", "retry_after": rl_key.retry_after_secs})),
+                )
+                    .into_response();
+            }
+        }
         for item in arr {
             if let Some((resp_val, _)) =
                 process_jsonrpc_message(&rt, &principal, &client_ip, EndpointScope::SmartHub, item).await
             {
                 if let Ok(line) = serde_json::to_string(&resp_val) {
-                    let _ = tx.send(line).await;
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(line))
+                        .await
+                        .is_err()
+                    {
+                        rt.legacy_sse.remove(sid);
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "sse_client_stalled"})),
+                        )
+                            .into_response();
+                    }
                 }
             }
         }
@@ -550,7 +628,17 @@ async fn handle_legacy_messages(
         process_jsonrpc_message(&rt, &principal, &client_ip, EndpointScope::SmartHub, &body).await
     {
         if let Ok(line) = serde_json::to_string(&resp_val) {
-            let _ = tx.send(line).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), tx.send(line))
+                .await
+                .is_err()
+            {
+                rt.legacy_sse.remove(sid);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": "sse_client_stalled"})),
+                )
+                    .into_response();
+            }
         }
     }
     StatusCode::ACCEPTED.into_response()
@@ -694,11 +782,11 @@ async fn process_jsonrpc_message(
             if can_access_section(&cfg, principal, SectionId::Models) {
                 resources.push(json!({"uri": "agy://models/catalog", "name": "Models Catalog", "mimeType": "application/json", "description": "Available Antigravity, Grok, and Venice Uncensored models"}));
             }
-            if can_access_section(&cfg, principal, SectionId::Sessions) {
+            if can_access_section(&cfg, principal, SectionId::Sessions)
+                && (principal.is_owner || principal.allow_root_access)
+            {
                 resources.push(json!({"uri": "agy://sessions/recent", "name": "Recent Sessions", "mimeType": "application/json", "description": "Recent bot conversations and active session ID"}));
-                if principal.is_owner || principal.allow_root_access {
-                    resources.push(json!({"uri": "agy://sessions/handoff", "name": "Session Handoff", "mimeType": "text/markdown", "description": "Current .handoff continuity summary"}));
-                }
+                resources.push(json!({"uri": "agy://sessions/handoff", "name": "Session Handoff", "mimeType": "text/markdown", "description": "Current .handoff continuity summary"}));
             }
             if can_access_section(&cfg, principal, SectionId::Skillhub) {
                 resources.push(json!({"uri": "agy://skillhub/roster", "name": "SkillHub Roster", "mimeType": "text/markdown", "description": "Superpowers, Anthropic Official Skills, and source matrix"}));
@@ -1145,8 +1233,10 @@ async fn read_resource(
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))
         }
         "agy://sessions/recent" => {
-            if !can_access_section(&cfg, principal, SectionId::Sessions) {
-                return Err("Permission denied: resource 'agy://sessions/recent' requires enabled 'sessions' section scope".to_string());
+            if !can_access_section(&cfg, principal, SectionId::Sessions)
+                || (!principal.is_owner && !principal.allow_root_access)
+            {
+                return Err("Permission denied: resource 'agy://sessions/recent' requires enabled owner/root sessions scope".to_string());
             }
             let val = rt.section_env.host.list_sessions(10);
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))

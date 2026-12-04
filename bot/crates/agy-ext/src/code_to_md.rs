@@ -167,6 +167,25 @@ EXT_STACK = {
 entries = []
 nested_zips = []
 stack = set()
+MAX_ZIP_FILES = 1000
+MAX_ZIP_FILE_BYTES = 10 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_NESTED_ZIPS = 8
+state = {'files': 0, 'total_read': 0, 'nested': 0}
+
+def read_bounded(fh, max_file_bytes):
+    chunks = []
+    read_len = 0
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        read_len += len(chunk)
+        state['total_read'] += len(chunk)
+        if read_len > max_file_bytes or state['total_read'] > MAX_ZIP_TOTAL_BYTES:
+            raise RuntimeError('zip_bomb_cap_exceeded')
+        chunks.append(chunk)
+    return b''.join(chunks)
 
 def walk_zip_bytes(raw_or_path, prefix, depth):
     ctx = zipfile.ZipFile(raw_or_path, 'r') if isinstance(raw_or_path, str) else zipfile.ZipFile(io.BytesIO(raw_or_path), 'r')
@@ -174,29 +193,36 @@ def walk_zip_bytes(raw_or_path, prefix, depth):
         for info in sorted(zf.infolist(), key=lambda i: i.filename):
             if info.is_dir():
                 continue
+            state['files'] += 1
+            if state['files'] > MAX_ZIP_FILES:
+                break
             mode = (info.external_attr >> 16) & 0o170000
             if mode == stat.S_IFLNK:
                 continue
             parts = [p for p in info.filename.replace('\\', '/').split('/') if p and p != '.']
-            if any(p in IGNORE_PARTS or p == '..' for p in parts):
+            if not parts or any(p in IGNORE_PARTS or p == '..' for p in parts):
                 continue
             rel = (prefix + '/' if prefix else '') + '/'.join(parts)
             ext = os.path.splitext(parts[-1])[1].lower()
-            if ext == '.zip' and depth < max_depth and info.file_size <= 32 * 1024 * 1024:
+            if ext == '.zip' and depth < max_depth and state['nested'] < MAX_NESTED_ZIPS and info.file_size <= MAX_ZIP_FILE_BYTES:
+                state['nested'] += 1
                 nested_zips.append(rel)
                 try:
                     with zf.open(info, 'r') as f:
-                        walk_zip_bytes(f.read(), rel + ' -> ', depth + 1)
+                        nested_raw = read_bounded(f, MAX_ZIP_FILE_BYTES)
+                    walk_zip_bytes(nested_raw, rel + ' -> ', depth + 1)
                 except Exception as exc:
                     entries.append({'path': rel, 'size': info.file_size, 'is_code': False, 'note': f'nested_zip_err:{exc}'})
                 continue
             is_code = ext in CODE_EXTS
             if ext in EXT_STACK:
                 stack.add(EXT_STACK[ext])
-            if is_code and info.file_size <= 256 * 1024:
+            if is_code and info.file_size <= 256 * 1024 and state['total_read'] < MAX_ZIP_TOTAL_BYTES:
                 try:
                     with zf.open(info, 'r') as f:
-                        head = f.read(2048).decode('utf-8', errors='ignore').lower()
+                        raw_head = f.read(2048)
+                    state['total_read'] += len(raw_head)
+                    head = raw_head.decode('utf-8', errors='ignore').lower()
                     if 'wc_payment_gateway' in head or 'woocommerce' in head:
                         stack.add('woocommerce')
                     if 'aiogram' in head or 'telebot' in head or 'python-telegram-bot' in head or 'telethon' in head:
@@ -250,6 +276,8 @@ print(json.dumps(out))
             .arg(py)
             .arg(zip_path)
             .arg(max_depth.clamp(1, 3).to_string())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -398,75 +426,86 @@ def safe_extract_rec(zpath, dest, depth, counters):
                     safe_extract_rec(target, nested_dir, depth + 1, counters)
 
 try:
-    with tempfile.TemporaryDirectory() as td:
-        safe_extract_rec(zip_path, td, 1, {'files': 0, 'bytes': 0})
-        files = []
-        for r, dirs, fns in os.walk(td):
-            dirs[:] = [d for d in dirs if d not in {'.git', 'node_modules', '__pycache__', '.venv'}]
-            for fn in sorted(fns):
-                fp = os.path.join(r, fn)
-                if not fn.lower().endswith('.zip') and os.path.getsize(fp) > 0:
-                    files.append(fp)
-        if not files:
-            print("Archive contains zero non-empty files.")
+    td = sys.argv[2]
+    safe_extract_rec(zip_path, td, 1, {'files': 0, 'bytes': 0})
+    files = []
+    for r, dirs, fns in os.walk(td):
+        dirs[:] = [d for d in dirs if d not in {'.git', 'node_modules', '__pycache__', '.venv'}]
+        for fn in sorted(fns):
+            fp = os.path.join(r, fn)
+            if not fn.lower().endswith('.zip') and os.path.getsize(fp) > 0:
+                files.append(fp)
+    if not files:
+        print("Archive contains zero non-empty files.")
+        sys.exit(2)
+    has_php = shutil.which('php') is not None
+    has_node = shutil.which('node') is not None
+    has_bash = shutil.which('bash') is not None
+    for fp in files:
+        rel = os.path.relpath(fp, td).replace('.__unpacked', '')
+        ext = os.path.splitext(fp)[1].lower()
+        try:
+            raw = open(fp, 'rb').read()
+        except Exception as e:
+            print(f"Cannot read `{rel}` inside zip: {e}")
             sys.exit(2)
-        has_php = shutil.which('php') is not None
-        has_node = shutil.which('node') is not None
-        has_bash = shutil.which('bash') is not None
-        for fp in files:
-            rel = os.path.relpath(fp, td).replace('.__unpacked', '')
-            ext = os.path.splitext(fp)[1].lower()
+        if ext in {'.py', '.php', '.js', '.mjs', '.cjs', '.sh', '.bash', '.ts', '.rs', '.go'}:
+            text = raw.decode('utf-8', errors='replace')
+            for line in text.splitlines():
+                low = line.strip().lower()
+                for m in PLACEHOLDERS:
+                    if m in low:
+                        print(f"Inner file `{rel}` contains lazy omission placeholder (`{m}`).")
+                        sys.exit(2)
+        if ext == '.py':
             try:
-                raw = open(fp, 'rb').read()
-            except Exception as e:
-                print(f"Cannot read `{rel}` inside zip: {e}")
+                ast.parse(raw, filename=rel)
+            except SyntaxError as e:
+                print(f"Python syntax error inside zip `{rel}` line {e.lineno}: {e.msg}")
                 sys.exit(2)
-            if ext in {'.py', '.php', '.js', '.mjs', '.cjs', '.sh', '.bash', '.ts', '.rs', '.go'}:
-                text = raw.decode('utf-8', errors='replace')
-                for line in text.splitlines():
-                    low = line.strip().lower()
-                    for m in PLACEHOLDERS:
-                        if m in low:
-                            print(f"Inner file `{rel}` contains lazy omission placeholder (`{m}`).")
-                            sys.exit(2)
-            if ext == '.py':
-                try:
-                    ast.parse(raw, filename=rel)
-                except SyntaxError as e:
-                    print(f"Python syntax error inside zip `{rel}` line {e.lineno}: {e.msg}")
-                    sys.exit(2)
-            elif ext == '.json':
-                try:
-                    json.loads(raw.decode('utf-8'))
-                except Exception as e:
-                    print(f"JSON syntax error inside zip `{rel}`: {e}")
-                    sys.exit(2)
-            elif ext == '.php' and has_php:
-                p = subprocess.run(['php', '-l', fp], capture_output=True, text=True, timeout=5)
-                if p.returncode != 0:
-                    print(f"PHP syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
-                    sys.exit(2)
-            elif ext in {'.js', '.mjs', '.cjs'} and has_node:
-                p = subprocess.run(['node', '--check', fp], capture_output=True, text=True, timeout=5)
-                if p.returncode != 0:
-                    print(f"JS syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
-                    sys.exit(2)
-            elif ext in {'.sh', '.bash'} and has_bash:
-                p = subprocess.run(['bash', '-n', fp], capture_output=True, text=True, timeout=5)
-                if p.returncode != 0:
-                    print(f"Shell syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
-                    sys.exit(2)
+        elif ext == '.json':
+            try:
+                json.loads(raw.decode('utf-8'))
+            except Exception as e:
+                print(f"JSON syntax error inside zip `{rel}`: {e}")
+                sys.exit(2)
+        elif ext == '.php' and has_php:
+            p = subprocess.run(['php', '-l', fp], capture_output=True, text=True, timeout=5)
+            if p.returncode != 0:
+                print(f"PHP syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
+                sys.exit(2)
+        elif ext in {'.js', '.mjs', '.cjs'} and has_node:
+            p = subprocess.run(['node', '--check', fp], capture_output=True, text=True, timeout=5)
+            if p.returncode != 0:
+                print(f"JS syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
+                sys.exit(2)
+        elif ext in {'.sh', '.bash'} and has_bash:
+            p = subprocess.run(['bash', '-n', fp], capture_output=True, text=True, timeout=5)
+            if p.returncode != 0:
+                print(f"Shell syntax error inside zip `{rel}`: {(p.stderr or p.stdout).strip()[:240]}")
+                sys.exit(2)
 except Exception as exc:
     print(f"Invalid or unreadable `.zip` `{os.path.basename(zip_path)}`: {exc}")
     sys.exit(2)
 sys.exit(0)
 "#;
+    let tmp = match tempfile::TempDir::new() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return Some(format!(
+                "Archive verification failed: could not create temporary directory: {e}"
+            ));
+        }
+    };
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         tokio::process::Command::new("python3")
             .arg("-c")
             .arg(py)
             .arg(zip_path)
+            .arg(tmp.path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -541,6 +580,8 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
             .arg(py_script)
             .arg(zip_path)
             .arg(tmp.path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await

@@ -14,24 +14,26 @@ jobs:
     name: Rust Bot & Gateway Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: bot
-      - name: Run cargo test (warnings denied)
+      - name: Run cargo test (warnings denied, locked external deps)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path bot/Cargo.toml
+        run: |
+          cargo update --workspace --manifest-path bot/Cargo.toml
+          cargo test --locked --manifest-path bot/Cargo.toml
 
   python-search-v3:
     name: Search v3 Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install search-v3 and pytest
@@ -45,14 +47,15 @@ jobs:
     name: Skills Catalog MCP Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: mcp/skills-catalog/package-lock.json
-      - name: Install & Build
+      - name: Install, Build & Test
         working-directory: mcp/skills-catalog
         run: |
           npm ci
           npm run build
+          node --test test/fetcher.test.mjs

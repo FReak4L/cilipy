@@ -162,6 +162,12 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+const MAX_PENDING_CONSENTS: usize = 64;
+const MAX_REDIRECT_URIS: usize = 8;
+const MAX_REDIRECT_URI_LEN: usize = 512;
+const MAX_STORED_TOKENS: usize = 256;
+const OAUTH_NOTIFY_COOLDOWN_SECS: i64 = 10;
+
 pub struct OAuthStore {
     path: PathBuf,
     cfg_store: Arc<GatewayConfigStore>,
@@ -169,6 +175,7 @@ pub struct OAuthStore {
     persist: RwLock<OAuthPersistFile>,
     pending_consents: DashMap<String, PendingConsent>,
     auth_codes: DashMap<String, AuthCodeRecord>,
+    last_notify_epoch: std::sync::atomic::AtomicI64,
 }
 
 impl OAuthStore {
@@ -193,6 +200,7 @@ impl OAuthStore {
             persist: RwLock::new(data),
             pending_consents: DashMap::new(),
             auth_codes: DashMap::new(),
+            last_notify_epoch: std::sync::atomic::AtomicI64::new(0),
         })
     }
 
@@ -263,6 +271,8 @@ impl OAuthStore {
             entry.status = ConsentStatus::Denied;
             return true;
         }
+        let now = Utc::now().timestamp();
+        self.auth_codes.retain(|_, v| now <= v.expires_at);
         let code = format!("code_{}", random_b64url(24));
         self.auth_codes.insert(
             code.clone(),
@@ -273,7 +283,7 @@ impl OAuthStore {
                 code_challenge: entry.code_challenge.clone(),
                 resource: entry.resource.clone(),
                 preset,
-                expires_at: Utc::now().timestamp() + AUTH_CODE_TTL_SECS,
+                expires_at: now + AUTH_CODE_TTL_SECS,
             },
         );
         entry.approved_preset = preset;
@@ -505,13 +515,15 @@ async fn handle_dcr_register(State(store): State<Arc<OAuthStore>>, body: Bytes) 
             .iter()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|s| is_safe_redirect_uri(s))
+            .filter(|s| s.len() <= MAX_REDIRECT_URI_LEN && is_safe_redirect_uri(s))
+            .take(MAX_REDIRECT_URIS)
             .map(str::to_string)
             .collect(),
         Some(Value::String(s)) => s
             .split(',')
             .map(str::trim)
-            .filter(|u| is_safe_redirect_uri(u))
+            .filter(|u| u.len() <= MAX_REDIRECT_URI_LEN && is_safe_redirect_uri(u))
+            .take(MAX_REDIRECT_URIS)
             .map(str::to_string)
             .collect(),
         _ => Vec::new(),
@@ -626,11 +638,49 @@ async fn handle_authorize_get(
         .map(|e| e.0 .0)
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Prune stale pending consents
+    // Prune stale pending consents and enforce hard capacity cap + notification cooldown BEFORE storing
+    // so no accepted pending consent is ever stranded without an Owner Telegram approval card.
     let now = Utc::now().timestamp();
     store
         .pending_consents
         .retain(|_, v| now.saturating_sub(v.created_at) < PENDING_CONSENT_TTL_SECS);
+    if store.pending_consents.len() >= MAX_PENDING_CONSENTS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "too_many_pending_consents", "error_description": "Too many pending OAuth authorization requests; retry shortly"})),
+        )
+            .into_response();
+    }
+
+    let prev_notify = store
+        .last_notify_epoch
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let elapsed = now.saturating_sub(prev_notify);
+    if elapsed < OAUTH_NOTIFY_COOLDOWN_SECS
+        || store
+            .last_notify_epoch
+            .compare_exchange(
+                prev_notify,
+                now,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        let retry_after = (OAUTH_NOTIFY_COOLDOWN_SECS - elapsed).max(1);
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "slow_down",
+                "error_description": format!("OAuth approval requests are rate-limited; retry in {retry_after}s")
+            })),
+        )
+            .into_response();
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, hv);
+        }
+        return resp;
+    }
 
     store.pending_consents.insert(
         req_id.clone(),
@@ -650,7 +700,6 @@ async fn handle_authorize_get(
         },
     );
 
-    // Trigger Telegram Owner 2FA inline approval immediately!
     let host = Arc::clone(&store.host);
     let rid_c = req_id.clone();
     let cname_c = client_name.clone();
@@ -821,6 +870,11 @@ async fn handle_token(State(store): State<Arc<OAuthStore>>, body: Bytes) -> Resp
             };
             {
                 let mut g = store.persist.write().unwrap_or_else(|e| e.into_inner());
+                g.tokens
+                    .retain(|t| !t.revoked && now <= t.refresh_expires_at);
+                while g.tokens.len() >= MAX_STORED_TOKENS {
+                    g.tokens.remove(0);
+                }
                 g.tokens.push(tok_rec);
                 store.save_locked(&g);
             }

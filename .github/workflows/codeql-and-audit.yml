@@ -22,21 +22,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ["python", "javascript-typescript"]
+        language: ["python", "javascript-typescript", "actions"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: github/codeql-action/init@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           languages: ${{ matrix.language }}
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
 
   rust-audit:
     name: RustSec Cargo Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@b8517f9c521584aa9e64a84b03c6b521dd042e55 # cargo-audit
       - name: Run cargo-audit on bot/Cargo.lock
         run: cargo audit --file bot/Cargo.lock
 
@@ -44,22 +44,23 @@ jobs:
     name: NPM High/Critical Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
-      - name: Audit skills-catalog, web, and ai-memory lockfiles
-        run: |
-          npm --prefix mcp/skills-catalog audit --package-lock-only --audit-level=high
-          npm --prefix mcp/skills-catalog/web audit --package-lock-only --audit-level=high
-          npm --prefix mcp/ai-memory audit --package-lock-only --audit-level=high
+      - name: Audit skills-catalog lockfile
+        run: npm --prefix mcp/skills-catalog audit --package-lock-only --audit-level=high
+      - name: Audit skills-catalog/web lockfile
+        run: npm --prefix mcp/skills-catalog/web audit --package-lock-only --audit-level=high
+      - name: Audit ai-memory lockfile
+        run: npm --prefix mcp/ai-memory audit --package-lock-only --audit-level=high
 
   dependency-review:
     name: PR Dependency Review Bot
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/dependency-review-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
         with:
           fail-on-severity: high

@@ -496,11 +496,17 @@ async def _curl_get(
             "timeout": timeout,
             "allow_redirects": False,
             "cookies": cookie_jar,
+            "trust_env": False,
+        }
+        if CurlOpt is None:
+            raise FetchError("curl_cffi.CurlOpt unavailable; cannot enforce SSRF DNS pinning / proxy disable")
+        curl_opts: dict[Any, Any] = {
+            CurlOpt.PROXY: "",
+            CurlOpt.NOPROXY: "",
         }
         if current_resolve:
-            if CurlOpt is None:
-                raise FetchError("curl_cffi.CurlOpt unavailable; cannot enforce SSRF DNS pinning")
-            session_kwargs["curl_options"] = {CurlOpt.RESOLVE: current_resolve}
+            curl_opts[CurlOpt.RESOLVE] = current_resolve
+        session_kwargs["curl_options"] = curl_opts
 
         async with AsyncSession(**session_kwargs) as session:
 

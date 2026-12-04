@@ -313,9 +313,13 @@ server.tool(
 
     try {
       const safeBase = ensureSafeTarget(baseDir);
-      const finalDir = path.resolve(safeBase, skill.slug);
-      if (!finalDir.startsWith(safeBase + path.sep)) {
+      const rawFinalDir = path.resolve(safeBase, skill.slug);
+      if (!rawFinalDir.startsWith(safeBase + path.sep)) {
         throw new Error(`Unsafe skill slug escapes target directory: ${skill.slug}`);
+      }
+      const finalDir = ensureSafeTarget(rawFinalDir);
+      if (!finalDir.startsWith(safeBase + path.sep)) {
+        throw new Error(`Unsafe resolved skill directory escapes target base: ${skill.slug}`);
       }
       const files = await downloadSkillFolder(skill, finalDir);
       return {

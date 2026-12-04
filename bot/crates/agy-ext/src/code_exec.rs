@@ -362,6 +362,8 @@ pub async fn run_execute_code(
 
     // When running inside bubblewrap (non-root OR network-isolated), bind the ephemeral rpc_dir
     // into `/run/agy-rpc` so Python can import `agy_tools` and connect ONLY to its own RPC socket.
+    // Whenever `allow_network` is explicitly false, fail closed if bubblewrap is absent rather
+    // than silently running on host with unrestricted network access.
     let use_sandbox = !req.allow_root || !req.allow_network;
     let (py_dir_in_proc, sock_in_proc, script_in_proc) = if use_sandbox {
         (
@@ -397,6 +399,25 @@ pub async fn run_execute_code(
     exec_opts.head_bytes = CODE_EXEC_HEAD_BYTES;
     exec_opts.tail_bytes = CODE_EXEC_TAIL_BYTES;
     if use_sandbox {
+        if req.allow_root
+            && req.cwd.is_dir()
+            && !req.cwd.starts_with(req.workspace_root)
+        {
+            let canon_cwd =
+                std::fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf());
+            if canon_cwd == Path::new("/") || canon_cwd.starts_with("/run/agy-rpc") {
+                srv_task.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), srv_task).await;
+                return format!(
+                    "[execute_code | error] refusing to bind conflicting sandbox cwd `{}`",
+                    canon_cwd.display()
+                );
+            }
+            // Mount cwd BEFORE /run/agy-rpc so an ancestor cwd (e.g. /run) never shadows the RPC mount.
+            exec_opts
+                .extra_rw_binds
+                .push((canon_cwd.clone(), canon_cwd));
+        }
         exec_opts
             .extra_rw_binds
             .push((rpc_dir.path().to_path_buf(), PathBuf::from("/run/agy-rpc")));

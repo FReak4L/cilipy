@@ -130,11 +130,19 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
         if CurlOpt is not None:
             self.assertEqual(
                 seen_session_kwargs[0]["curl_options"],
-                {CurlOpt.RESOLVE: ["hop1.example:443:93.184.216.34"]},
+                {
+                    CurlOpt.PROXY: "",
+                    CurlOpt.NOPROXY: "",
+                    CurlOpt.RESOLVE: ["hop1.example:443:93.184.216.34"],
+                },
             )
             self.assertEqual(
                 seen_session_kwargs[1]["curl_options"],
-                {CurlOpt.RESOLVE: ["hop2.example:443:93.184.216.35"]},
+                {
+                    CurlOpt.PROXY: "",
+                    CurlOpt.NOPROXY: "",
+                    CurlOpt.RESOLVE: ["hop2.example:443:93.184.216.35"],
+                },
             )
 
         # Exact byte-cap chunk must stop immediately without requesting another chunk
@@ -523,6 +531,162 @@ class TestMCPProtocolAndTools(unittest.TestCase):
             orch2.registry.bandit.get_arm("ddg_html").beta,
         )
         mcp_tools._PERSISTENT_ENGINE_HEALTH.clear()
+
+    def test_wave5_katana_scope_dot_strip_proxy_guard_and_trust_env_false(self) -> None:
+        from engine.crawler import KatanaPipeline
+        from mcp_server import fetcher as fetcher_mod
+
+        # 1. allowed_domains=['.'] strips cleanly to empty instead of {''}
+        pipe_dot = KatanaPipeline(binary_path=None, allowed_domains=[".", "  ..  ", ".Example.COM."])
+        self.assertEqual(pipe_dot.allowed_domains, {"example.com"})
+
+        # 2. Leading '-' flag injection raises ValueError; unsupported pool proxy scheme (socks4)
+        # falls back cleanly to direct DNS-pinned schema extraction without aborting search.
+        pipe_proxy = KatanaPipeline(binary_path="/bin/true", allowed_domains=["example.com"])
+        with self.assertRaises(ValueError):
+            asyncio.run(pipe_proxy.crawl(["https://example.com/"], proxy_url="-flag-injection"))
+        pipe_pool = KatanaPipeline(
+            binary_path="/bin/true",
+            allowed_domains=["example.com"],
+            enrich_metadata=False,
+        )
+        res_socks4 = asyncio.run(
+            pipe_pool.crawl(["https://example.com/"], proxy_url="socks4://127.0.0.1:1080")
+        )
+        self.assertEqual(len(res_socks4), 1)
+        self.assertEqual(res_socks4[0].source, "direct_schema")
+
+        # 3. _curl_get must pass trust_env=False to AsyncSession so proxy env vars cannot bypass CURLOPT_RESOLVE
+        captured_kwargs: dict = {}
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://example.com/"
+            encoding = "utf-8"
+
+            async def aiter_content(self):
+                yield b"ok"
+
+            async def aclose(self):
+                return None
+
+        class _FakeSession:
+            def __init__(self, **kwargs):
+                captured_kwargs.update(kwargs)
+                self.cookies = None
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, *a, **kw):
+                return _FakeResp()
+
+        with patch.object(fetcher_mod, "AsyncSession", _FakeSession):
+            resp = asyncio.run(
+                fetcher_mod._curl_get(
+                    "https://example.com/",
+                    timeout=5.0,
+                    resolve_entries=["example.com:443:93.184.216.34"],
+                )
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b"ok")
+        self.assertIs(captured_kwargs.get("trust_env"), False)
+        curl_opts = captured_kwargs.get("curl_options") or {}
+        if fetcher_mod.CurlOpt is not None:
+            self.assertEqual(curl_opts.get(fetcher_mod.CurlOpt.PROXY), "")
+            self.assertEqual(curl_opts.get(fetcher_mod.CurlOpt.NOPROXY), "")
+
+    def test_wave5_katana_preserves_ipv6_brackets_in_scope_regex(self):
+        from engine.crawler import KatanaPipeline
+        import mcp_server.fetcher as fetcher_mod
+
+        captured_cmd: list[str] = []
+
+        class _FakeProc:
+            returncode = 0
+            stdin = None
+            stdout = None
+
+            async def wait(self):
+                return 0
+
+        async def _fake_exec(*cmd, **kwargs):
+            captured_cmd.extend(str(c) for c in cmd)
+            return _FakeProc()
+
+        async def _fake_validate(url: str):
+            return url, ["2606:4700:4700::1111"]
+
+        crawler = KatanaPipeline(
+            allowed_domains=["2606:4700:4700::1111"],
+            binary_path="/usr/bin/true",
+            enrich_metadata=False,
+        )
+        with (
+            patch.dict(os.environ, {"SEARCH_V3_ALLOW_KATANA_BINARY": "1"}),
+            patch.object(fetcher_mod, "validate_public_url_resolved", _fake_validate),
+            patch("asyncio.create_subprocess_exec", _fake_exec),
+        ):
+            asyncio.run(crawler.crawl(["https://[2606:4700:4700::1111]/"]))
+
+        cs_values = [
+            captured_cmd[i + 1]
+            for i in range(len(captured_cmd) - 1)
+            if captured_cmd[i] == "-cs"
+        ]
+        self.assertEqual(len(cs_values), 1)
+        self.assertIn(r"\[2606:4700:4700::1111\]", cs_values[0])
+
+    def test_wave5_katana_early_stdin_broken_pipe_does_not_abort(self):
+        from engine.crawler import KatanaPipeline
+        import mcp_server.fetcher as fetcher_mod
+
+        class _BrokenStdin:
+            closed = False
+
+            def write(self, data):
+                return None
+
+            async def drain(self):
+                raise BrokenPipeError("katana exited early")
+
+            def close(self):
+                self.closed = True
+
+        fake_stdin = _BrokenStdin()
+
+        class _FakeProc:
+            returncode = 1
+            stdin = fake_stdin
+            stdout = None
+
+            async def wait(self):
+                return 1
+
+        async def _fake_exec(*cmd, **kwargs):
+            return _FakeProc()
+
+        async def _fake_validate(url: str):
+            return url, ["93.184.216.34"]
+
+        crawler = KatanaPipeline(
+            allowed_domains=["example.com"],
+            binary_path="/usr/bin/true",
+            enrich_metadata=False,
+        )
+        with (
+            patch.dict(os.environ, {"SEARCH_V3_ALLOW_KATANA_BINARY": "1"}),
+            patch.object(fetcher_mod, "validate_public_url_resolved", _fake_validate),
+            patch("asyncio.create_subprocess_exec", _fake_exec),
+        ):
+            out = asyncio.run(crawler.crawl(["https://example.com/"]))
+        self.assertEqual(out, [])
+        self.assertTrue(fake_stdin.closed)
 
 
 if __name__ == "__main__":

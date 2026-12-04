@@ -56,7 +56,7 @@
       "env": {
         "AGENT_BROWSER_CONFIG": "/root/agy-stack/config/mcp/agent-browser.json",
         "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/bin/chromium",
-        "AGENT_BROWSER_SOCKET_DIR": "/tmp/agent-browser"
+        "AGENT_BROWSER_SOCKET_DIR": "/run/agy-telegram/agent-browser"
       }
     }
   }
