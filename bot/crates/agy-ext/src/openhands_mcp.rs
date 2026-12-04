@@ -663,8 +663,11 @@ async fn dispatch_tool_call(
             tool_reply(id, out)
         }
         "oh_execute_code" => {
-            ctx.turn_state.reset_mcp_calls();
-            let out = execute_agent_tool_with_state("execute_code", targs, &cfg, &ctx.turn_state).await;
+            // Scope taint and RPC counters strictly to this execute_code invocation so a
+            // search/fetch RPC inside one request cannot permanently taint later requests
+            // or unrelated gateway principals sharing `OpenHandsMcpContext`.
+            let call_state = Arc::new(TurnRuntimeState::new());
+            let out = execute_agent_tool_with_state("execute_code", targs, &cfg, &call_state).await;
             tool_reply(id, out)
         }
         "oh_pty_start" => {
@@ -755,12 +758,17 @@ async fn dispatch_tool_call(
             }
             let task = prepend_packed_attachments(raw_task, targs, &cwd).await;
             let max_steps = targs.get("max_steps").and_then(Value::as_u64).map(|n| n as usize);
-            let session_key = targs
+            let requested_session_key = targs
                 .get("session_key")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // Gateway callers keep their derived owner key; caller arguments cannot replace it.
+            let session_key = match caller_id {
+                Some(_) => cfg.session_key.clone(),
+                None => requested_session_key,
+            };
             let sys = targs.get("system_prompt").and_then(Value::as_str);
             let timeout_secs = targs
                 .get("timeout_secs")
@@ -927,7 +935,7 @@ async fn dispatch_tool_call(
                             &ctx.workspace,
                             &ctx.mcp_config,
                             &ctx.skills_dir,
-                            None,
+                            cfg.session_key.clone(),
                             allow_root,
                             true,
                             true,
@@ -956,7 +964,7 @@ async fn dispatch_tool_call(
                             &ctx.mcp_config,
                             &ctx.skills_dir,
                             &ctx.state_dir,
-                            None,
+                            cfg.session_key.clone(),
                             allow_root,
                             true,
                             true,

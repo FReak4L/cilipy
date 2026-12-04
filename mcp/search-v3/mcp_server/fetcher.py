@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+try:
+    from curl_cffi import CurlOpt
+except Exception:  # pragma: no cover
+    CurlOpt = None  # type: ignore[assignment]
 from curl_cffi.requests import AsyncSession
 from lxml import html as lxml_html
 
@@ -83,8 +87,13 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-async def validate_public_url(url: str) -> str:
-    """Validate HTTP(S) URL syntax and block SSRF to private/loopback/link-local hosts."""
+def _format_resolve_entry(host: str, port: int, ips: list[str]) -> str:
+    formatted = [f"[{ip}]" if ":" in ip else ip for ip in sorted(set(ips))]
+    return f"{host}:{port}:{','.join(formatted)}"
+
+
+async def validate_public_url_resolved(url: str) -> tuple[str, list[str]]:
+    """Validate HTTP(S) URL syntax, block SSRF to non-public IPs, and return `(url, curl_resolve_entries)`."""
     cleaned = url.strip()
     if not is_valid_http_url(cleaned):
         raise FetchError(f"Invalid or unsupported URL (only public http/https allowed): {url!r}")
@@ -92,30 +101,37 @@ async def validate_public_url(url: str) -> str:
     host = (parsed.hostname or "").strip().lower()
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
         raise FetchError(f"Blocked internal/local hostname: {host!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-    # Direct IP literal check
+    # Direct IP literal check (already pinned by URL; no DNS lookup needed)
     try:
         ipaddress.ip_address(host)
         if _is_forbidden_ip(host):
             raise FetchError(f"Blocked non-public IP address: {host}")
-        return cleaned
+        return cleaned, []
     except ValueError:
         pass
 
     # DNS resolution check against private / metadata ranges
     try:
         infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM
         )
     except socket.gaierror as exc:
         raise FetchError(f"DNS lookup failed for {host!r}: {exc}") from exc
 
-    resolved_ips = {info[4][0] for info in infos if info[4]}
+    resolved_ips = sorted({info[4][0] for info in infos if info[4]})
     if not resolved_ips:
         raise FetchError(f"No IP addresses resolved for {host!r}")
     for ip_str in resolved_ips:
         if _is_forbidden_ip(ip_str):
             raise FetchError(f"Blocked SSRF target {host!r} -> non-public IP {ip_str}")
+    return cleaned, [_format_resolve_entry(host, port, resolved_ips)]
+
+
+async def validate_public_url(url: str) -> str:
+    """Validate HTTP(S) URL syntax and block SSRF to private/loopback/link-local hosts."""
+    cleaned, _ = await validate_public_url_resolved(url)
     return cleaned
 
 
@@ -414,19 +430,33 @@ async def _read_bounded_body(
         await _abort_response(resp)
 
 
-async def _curl_get(url: str, *, timeout: float, max_redirects: int = 6) -> _BoundedHttpResponse:
-    """GET via BoringSSL curl_cffi with hop-by-hop SSRF redirect validation, total deadline, and H2->H1 body fallback."""
-    current_url = url
+async def _curl_get(
+    url: str,
+    *,
+    timeout: float,
+    max_redirects: int = 6,
+    resolve_entries: list[str] | None = None,
+) -> _BoundedHttpResponse:
+    """GET via BoringSSL curl_cffi with DNS-pinned CURLOPT_RESOLVE, hop-by-hop SSRF validation, total deadline, and H2->H1 fallback."""
+    if resolve_entries is None:
+        current_url, current_resolve = await validate_public_url_resolved(url)
+    else:
+        current_url, current_resolve = url, list(resolve_entries)
     deadline = asyncio.get_running_loop().time() + float(timeout)
-    async with AsyncSession(
-        impersonate="chrome124",
-        timeout=timeout,
-        allow_redirects=False,
-    ) as session:
-        for _ in range(max_redirects + 1):
-            rem_time = deadline - asyncio.get_running_loop().time()
-            if rem_time <= 0:
-                raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {current_url}")
+    for _ in range(max_redirects + 1):
+        rem_time = deadline - asyncio.get_running_loop().time()
+        if rem_time <= 0:
+            raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {current_url}")
+
+        session_kwargs: dict[str, Any] = {
+            "impersonate": "chrome124",
+            "timeout": timeout,
+            "allow_redirects": False,
+        }
+        if current_resolve and CurlOpt is not None:
+            session_kwargs["curl_options"] = {CurlOpt.RESOLVE: current_resolve}
+
+        async with AsyncSession(**session_kwargs) as session:
 
             async def _fetch_once(http_ver: Any = None) -> tuple[int, dict[str, str], str, bytes]:
                 kwargs: dict[str, Any] = {"headers": _CHROME_HEADERS, "stream": True}
@@ -452,17 +482,17 @@ async def _curl_get(url: str, *, timeout: float, max_redirects: int = 6) -> _Bou
                 else:
                     raise
 
-            if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
-                next_url = urljoin(current_url, hdrs["location"].strip())
-                current_url = await validate_public_url(next_url)
-                continue
+        if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+            next_url = urljoin(current_url, hdrs["location"].strip())
+            current_url, current_resolve = await validate_public_url_resolved(next_url)
+            continue
 
-            return _BoundedHttpResponse(
-                url=final_u,
-                status_code=status,
-                headers=hdrs,
-                content=body,
-            )
+        return _BoundedHttpResponse(
+            url=final_u,
+            status_code=status,
+            headers=hdrs,
+            content=body,
+        )
     raise FetchError(f"Too many redirects (>{max_redirects}) for {url}")
 
 
@@ -478,7 +508,7 @@ async def fetch_url_content(
     timeout: float = 15.0,
 ) -> FetchedDocument:
     """Fetch a public HTTP(S) URL cleanly with SSRF guard, BoringSSL TLS, and Markdown extraction."""
-    safe_url = await validate_public_url(url)
+    safe_url, resolve_entries = await validate_public_url_resolved(url)
     max_chars = max(500, min(int(max_chars), 100_000))
     start_char = max(0, int(start_char))
     timeout = max(2.0, min(float(timeout), 60.0))
@@ -515,7 +545,7 @@ async def fetch_url_content(
                     continue
 
     try:
-        resp = await _curl_get(safe_url, timeout=timeout)
+        resp = await _curl_get(safe_url, timeout=timeout, resolve_entries=resolve_entries)
     except Exception as exc:
         raise FetchError(f"HTTP fetch failed for {safe_url}: {exc}") from exc
 
