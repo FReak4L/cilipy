@@ -328,11 +328,16 @@ pub fn validate_browser_url(raw_url: &str, is_owner: bool) -> std::result::Resul
     Ok(parsed.to_string())
 }
 
-/// Async SSRF check that also resolves DNS and blocks any domain mapping to non-public IPs.
+const METADATA_BLOCK_CIDRS: &str = "169.254.169.254/32,fd00:ec2::254/128";
+const NON_OWNER_BLOCK_CIDRS: &str =
+    "100.64.0.0/10,169.254.0.0/16,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10,::1/128";
+
+/// Async SSRF check that resolves DNS, rejects non-public IPs, and returns a validated
+/// `(url, host, pinned_ip)` tuple so downstream browser connections pin the checked address.
 async fn validate_browser_url_resolved(
     raw_url: &str,
     is_owner: bool,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(String, String, Option<IpAddr>), String> {
     let safe = validate_browser_url(raw_url, is_owner)?;
     let parsed = Url::parse(&safe).map_err(|e| format!("Invalid URL: {e}"))?;
     let host_l = parsed
@@ -340,16 +345,15 @@ async fn validate_browser_url_resolved(
         .unwrap_or("")
         .trim_matches(['[', ']'])
         .to_ascii_lowercase();
-    if host_l.parse::<IpAddr>().is_ok() {
-        return Ok(safe);
+    if let Ok(ip) = host_l.parse::<IpAddr>() {
+        return Ok((safe, host_l, Some(ip)));
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
     let addrs = tokio::net::lookup_host((host_l.as_str(), port))
         .await
         .map_err(|e| format!("SSRF guard: DNS resolution failed for '{host_l}': {e}"))?;
-    let mut saw_any = false;
+    let mut first_ip: Option<IpAddr> = None;
     for sa in addrs {
-        saw_any = true;
         let ip = sa.ip();
         if ip == IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
             return Err("Access to cloud metadata endpoint is forbidden".to_string());
@@ -359,11 +363,38 @@ async fn validate_browser_url_resolved(
                 "SSRF guard: host '{host_l}' resolved to non-public IP '{ip}'"
             ));
         }
+        if first_ip.is_none() {
+            first_ip = Some(ip);
+        }
     }
-    if !saw_any {
+    if first_ip.is_none() {
         return Err(format!("SSRF guard: DNS returned no addresses for '{host_l}'"));
     }
-    Ok(safe)
+    Ok((safe, host_l, first_ip))
+}
+
+fn moli_ssrf_args_and_envs(is_owner: bool) -> (Vec<String>, Vec<(&'static str, String)>) {
+    if is_owner {
+        (
+            vec!["--block-cidrs".to_string(), METADATA_BLOCK_CIDRS.to_string()],
+            Vec::new(),
+        )
+    } else {
+        (
+            vec!["--block-cidrs".to_string(), NON_OWNER_BLOCK_CIDRS.to_string()],
+            vec![("MOLI_BLOCK_PRIVATE_NETWORKS", "1".to_string())],
+        )
+    }
+}
+
+fn host_pin_chrome_args(host: &str, ip: IpAddr) -> String {
+    let ip_fmt = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!(
+        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP {host} {ip_fmt}"
+    )
 }
 
 fn canonicalize_or_nearest_parent(path: &Path) -> PathBuf {
@@ -522,7 +553,8 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
+            let (safe_url, _host, _pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let fmt = match args
                 .get("format")
                 .and_then(Value::as_str)
@@ -541,15 +573,17 @@ pub async fn call_browser_tool(
                 other if other.starts_with("ms:") => other.to_string(),
                 _ => "done".to_string(),
             };
-            let cmd_args = vec![
+            let (ssrf_flags, moli_envs) = moli_ssrf_args_and_envs(principal.is_owner);
+            let mut cmd_args = vec![
                 "fetch".to_string(),
                 "--dump".to_string(),
                 fmt.to_string(),
                 "--wait".to_string(),
                 wait_clean,
-                safe_url.clone(),
             ];
-            let stdout = run_cmd_bounded(&moli_bin(), &cmd_args, &[], 35).await?;
+            cmd_args.extend(ssrf_flags);
+            cmd_args.push(safe_url.clone());
+            let stdout = run_cmd_bounded(&moli_bin(), &cmd_args, &moli_envs, 35).await?;
             let text = String::from_utf8_lossy(&stdout).into_owned();
             Ok(json!({
                 "engine": "moli",
@@ -563,20 +597,23 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
+            let (safe_url, _host, _pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let out_raw = args
                 .get("output_path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "output_path is required".to_string())?;
             let out_path = resolve_workspace_file(workspace, out_raw, principal.is_owner)?;
-            let cmd_args = vec![
+            let (ssrf_flags, moli_envs) = moli_ssrf_args_and_envs(principal.is_owner);
+            let mut cmd_args = vec![
                 "fetch".to_string(),
                 "--layout".to_string(),
                 "--dump".to_string(),
                 "screenshot".to_string(),
-                safe_url.clone(),
             ];
-            let png_bytes = run_cmd_bounded(&moli_bin(), &cmd_args, &[], 40).await?;
+            cmd_args.extend(ssrf_flags);
+            cmd_args.push(safe_url.clone());
+            let png_bytes = run_cmd_bounded(&moli_bin(), &cmd_args, &moli_envs, 40).await?;
             std::fs::write(&out_path, &png_bytes)
                 .map_err(|e| format!("Failed to save screenshot: {e}"))?;
             Ok(json!({
@@ -591,8 +628,15 @@ pub async fn call_browser_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "url is required".to_string())?;
-            let safe_url = validate_browser_url_resolved(raw_url, principal.is_owner).await?;
+            let (safe_url, host, pinned_ip) =
+                validate_browser_url_resolved(raw_url, principal.is_owner).await?;
             let mut cmd_args = vec!["--session".to_string(), session];
+            if !principal.is_owner {
+                if let Some(ip) = pinned_ip {
+                    cmd_args.push("--args".to_string());
+                    cmd_args.push(host_pin_chrome_args(&host, ip));
+                }
+            }
             if let Some(prof) = args.get("profile").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let p_name = sanitize_ident(prof, "default");
                 let p_dir = state_dir.join("browser_profiles").join(p_name);

@@ -69,6 +69,87 @@ class TestFetcherAndSSRFGuard(unittest.TestCase):
             with self.assertRaises(FetchError):
                 asyncio.run(_curl_get("https://example.com/start", timeout=5.0))
 
+    def test_bounded_body_aborts_producer_and_preserves_charset_and_h2_fallback(self) -> None:
+        from mcp_server.fetcher import _curl_get, _read_bounded_body, decode_bounded_html
+
+        # 1. Charset preservation (#6)
+        self.assertEqual(
+            decode_bounded_html(b"caf\xe9", "text/html; charset=windows-1252"),
+            "café",
+        )
+        self.assertEqual(
+            decode_bounded_html(b"hello", "text/html; charset=nonexistent-999"),
+            "hello",
+        )
+
+        # 2. Early abort sets quit_now & cancels astream_task (#7)
+        async def _check_abort() -> None:
+            quit_ev = asyncio.Event()
+            producer_cancelled = False
+
+            async def _forever() -> None:
+                nonlocal producer_cancelled
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    producer_cancelled = True
+                    raise
+
+            task = asyncio.create_task(_forever())
+            await asyncio.sleep(0)
+
+            class _OversizedResp:
+                def __init__(self) -> None:
+                    self.quit_now = quit_ev
+                    self.astream_task = task
+
+                async def aiter_content(self):
+                    yield b"A" * 50
+                    yield b"B" * 50
+
+            data = await _read_bounded_body(_OversizedResp(), max_bytes=32)
+            self.assertEqual(data, b"A" * 32)
+            self.assertTrue(quit_ev.is_set())
+            self.assertTrue(producer_cancelled)
+
+        asyncio.run(_check_abort())
+
+        # 3. Mid-body HTTP/2 error falls back cleanly to HTTP/1.1 (#8)
+        calls: list[Any] = []
+
+        class _H2BodyFailResp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://example.com/page"
+
+            async def aiter_content(self):
+                yield b"partial"
+                raise RuntimeError("http/2 stream error: rst_stream")
+
+        class _H1OkResp:
+            status_code = 200
+            headers = {"content-type": "text/plain"}
+            url = "https://example.com/page"
+
+            async def aiter_content(self):
+                yield b"CLEAN_H1_BODY"
+
+        class _FallbackSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, url, **kwargs):
+                calls.append(kwargs.get("http_version"))
+                return _H2BodyFailResp() if len(calls) == 1 else _H1OkResp()
+
+        with patch("mcp_server.fetcher.AsyncSession", return_value=_FallbackSession()):
+            out = asyncio.run(_curl_get("https://example.com/page", timeout=5.0))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out.content, b"CLEAN_H1_BODY")
+
     def test_html_to_markdown_headings_and_links(self) -> None:
         sample_html = """
         <html>

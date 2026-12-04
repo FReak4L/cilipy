@@ -2636,10 +2636,11 @@ pub async fn execute_agent_tool_with_state(
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(5, MAX_CODE_EXEC_TIMEOUT_SECS);
-        let allow_network = if cfg.allow_root && !state.is_tainted() {
+        let effective_allow_root = cfg.allow_root && !state.is_tainted();
+        let allow_network = if effective_allow_root {
             args.get("allow_network")
                 .and_then(Value::as_bool)
-                .unwrap_or(true)
+                .unwrap_or(false)
         } else {
             false
         };
@@ -2650,6 +2651,9 @@ pub async fn execute_agent_tool_with_state(
             let c = cfg_clone.clone();
             let st = Arc::clone(&state_clone);
             Box::pin(async move {
+                if allow_network && matches!(tool_name.as_str(), "web_search" | "fetch_url") {
+                    return "CommandGuard DENIED: web_search/fetch_url cannot be invoked inside a network-enabled execute_code process; rerun with allow_network=false.".to_string();
+                }
                 execute_core_agent_tool(&tool_name, &tool_args, &c, &st).await
             })
         });
@@ -2659,7 +2663,7 @@ pub async fn execute_agent_tool_with_state(
                 code,
                 cwd: &cfg.cwd,
                 workspace_root: &cfg.workspace_root,
-                allow_root: cfg.allow_root,
+                allow_root: effective_allow_root,
                 allow_network,
                 timeout_secs: timeout,
             },
@@ -2778,10 +2782,18 @@ async fn execute_core_agent_tool(
                 !cfg.allow_root || args.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
 
             if want_bg {
-                let owner_tag = cfg
+                let owner_tag = match cfg
                     .session_key
-                    .clone()
-                    .unwrap_or_else(|| cfg.engine_id.clone());
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(k) => k.to_string(),
+                    None if cfg.allow_root => cfg.engine_id.clone(),
+                    None => {
+                        return "Permission denied: non-root background/PTY sessions require an isolated caller session_key.".to_string();
+                    }
+                };
                 let req = StartPtyRequest {
                     command: cmd_str.to_string(),
                     cwd: cfg.cwd.clone(),
@@ -2828,10 +2840,18 @@ async fn execute_core_agent_tool(
             let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             let session_id = args.get("session_id").and_then(Value::as_str).unwrap_or("");
             let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let owner_tag = cfg
+            let owner_tag = match cfg
                 .session_key
-                .clone()
-                .unwrap_or_else(|| cfg.engine_id.clone());
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(k) => k.to_string(),
+                None if cfg.allow_root => cfg.engine_id.clone(),
+                None => {
+                    return "Permission denied: non-root process_manage requires an isolated caller session_key.".to_string();
+                }
+            };
 
             let owner_filter = if cfg.allow_root {
                 None
@@ -2865,7 +2885,15 @@ async fn execute_core_agent_tool(
                         return "Error: 'session_id' is required for write.".to_string();
                     }
                     let input = args.get("input").and_then(Value::as_str).unwrap_or("");
-                    if !input.trim().is_empty() {
+                    let send_enter = args.get("send_enter").and_then(Value::as_bool).unwrap_or(true);
+                    let ctrl_c = args.get("ctrl_c").and_then(Value::as_bool).unwrap_or(false);
+                    if !input.is_empty() {
+                        if !send_enter {
+                            return "CommandGuard DENIED process_manage.write: fragmented PTY writes with send_enter=false are not allowed; send a complete command with send_enter=true.".to_string();
+                        }
+                        if input.bytes().any(|b| matches!(b, 0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f)) {
+                            return "CommandGuard DENIED process_manage.write: control characters (backspace/escape/etc.) are not allowed in PTY command input.".to_string();
+                        }
                         let guard_ctx = CommandGuardContext {
                             allow_root: cfg.allow_root,
                             cwd: &cfg.cwd,
@@ -2873,20 +2901,23 @@ async fn execute_core_agent_tool(
                             tainted: state.is_tainted(),
                             interactive: false,
                         };
-                        match evaluate_command(input, &guard_ctx) {
-                            CommandVerdict::Allowed => {}
-                            CommandVerdict::Denied { rule, reason } => {
-                                return format!("CommandGuard DENIED process_manage.write ({rule}): {reason}");
+                        for line in input.split(['\n', '\r']) {
+                            if line.trim().is_empty() {
+                                continue;
                             }
-                            CommandVerdict::NeedsApproval { risk, reason, .. } => {
-                                return format!(
-                                    "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
-                                );
+                            match evaluate_command(line, &guard_ctx) {
+                                CommandVerdict::Allowed => {}
+                                CommandVerdict::Denied { rule, reason } => {
+                                    return format!("CommandGuard DENIED process_manage.write ({rule}): {reason}");
+                                }
+                                CommandVerdict::NeedsApproval { risk, reason, .. } => {
+                                    return format!(
+                                        "CommandGuard APPROVAL REQUIRED process_manage.write ({risk}): {reason}"
+                                    );
+                                }
                             }
                         }
                     }
-                    let send_enter = args.get("send_enter").and_then(Value::as_bool).unwrap_or(true);
-                    let ctrl_c = args.get("ctrl_c").and_then(Value::as_bool).unwrap_or(false);
                     match write_session_for_owner(
                         &cfg.state_dir,
                         session_id,

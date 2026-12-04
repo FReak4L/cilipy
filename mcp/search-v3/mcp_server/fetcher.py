@@ -320,13 +320,82 @@ class _BoundedHttpResponse:
         return self.content.decode("utf-8", errors="replace")
 
 
-async def _read_bounded_body(resp: Any, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
-    """Stream response body up to `max_bytes` so huge payloads never exhaust RAM."""
+async def _abort_response(resp: Any) -> None:
+    """Abort an in-flight curl_cffi streaming transfer immediately so huge bodies stop downloading."""
+    quit_ev = getattr(resp, "quit_now", None)
+    if quit_ev is not None and callable(getattr(quit_ev, "set", None)):
+        try:
+            quit_ev.set()
+        except Exception:
+            pass
+    task = getattr(resp, "astream_task", None)
+    if task is not None and callable(getattr(task, "cancel", None)):
+        try:
+            if not getattr(task, "done", lambda: False)():
+                task.cancel()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+        except BaseException:
+            pass
+    else:
+        aclose = getattr(resp, "aclose", None)
+        if callable(aclose):
+            try:
+                await asyncio.wait_for(aclose(), timeout=1.0)
+            except BaseException:
+                pass
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def decode_bounded_html(raw: bytes, content_type: str = "", response_encoding: str | None = None) -> str:
+    """Decode HTML bytes honoring declared charset/response encoding with safe UTF-8 fallback."""
+    charset = None
+    m = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9._-]+)", content_type or "", re.IGNORECASE)
+    if m:
+        charset = m.group(1).strip()
+    if not charset and response_encoding:
+        charset = str(response_encoding).strip()
+    if charset:
+        try:
+            return raw.decode(charset, errors="replace")
+        except LookupError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+async def _read_bounded_body(
+    resp: Any,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    """Stream response body up to `max_bytes` within `deadline`, aborting early if capped."""
     chunks: list[bytes] = []
     total = 0
     try:
         if hasattr(resp, "aiter_content"):
-            async for chunk in resp.aiter_content():
+            aiter = resp.aiter_content().__aiter__()
+            while True:
+                if deadline is not None:
+                    rem_time = deadline - asyncio.get_running_loop().time()
+                    if rem_time <= 0:
+                        raise asyncio.TimeoutError("Response body transfer exceeded total deadline")
+                    try:
+                        chunk = await asyncio.wait_for(aiter.__anext__(), timeout=rem_time)
+                    except StopAsyncIteration:
+                        break
+                else:
+                    try:
+                        chunk = await aiter.__anext__()
+                    except StopAsyncIteration:
+                        break
                 if not chunk:
                     continue
                 rem = max_bytes - total
@@ -342,53 +411,54 @@ async def _read_bounded_body(resp: Any, max_bytes: int = MAX_DOWNLOAD_BYTES) -> 
         raw = getattr(resp, "content", b"") or b""
         return raw[:max_bytes]
     finally:
-        aclose = getattr(resp, "aclose", None)
-        if callable(aclose):
-            try:
-                await aclose()
-            except Exception:
-                pass
+        await _abort_response(resp)
 
 
 async def _curl_get(url: str, *, timeout: float, max_redirects: int = 6) -> _BoundedHttpResponse:
-    """GET via BoringSSL curl_cffi with hop-by-hop SSRF redirect validation and bounded body streaming."""
+    """GET via BoringSSL curl_cffi with hop-by-hop SSRF redirect validation, total deadline, and H2->H1 body fallback."""
     current_url = url
+    deadline = asyncio.get_running_loop().time() + float(timeout)
     async with AsyncSession(
         impersonate="chrome124",
         timeout=timeout,
         allow_redirects=False,
     ) as session:
         for _ in range(max_redirects + 1):
+            rem_time = deadline - asyncio.get_running_loop().time()
+            if rem_time <= 0:
+                raise FetchError(f"HTTP fetch timed out after {timeout:.1f}s for {current_url}")
+
+            async def _fetch_once(http_ver: Any = None) -> tuple[int, dict[str, str], str, bytes]:
+                kwargs: dict[str, Any] = {"headers": _CHROME_HEADERS, "stream": True}
+                if http_ver is not None:
+                    kwargs["http_version"] = http_ver
+                step_rem = max(0.2, deadline - asyncio.get_running_loop().time())
+                resp = await asyncio.wait_for(session.get(current_url, **kwargs), timeout=step_rem)
+                status = int(resp.status_code)
+                hdrs = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
+                final_u = str(getattr(resp, "url", None) or current_url)
+                if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
+                    await _abort_response(resp)
+                    return status, hdrs, final_u, b""
+                body = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES, deadline=deadline)
+                return status, hdrs, final_u, body
+
             try:
-                resp = await session.get(current_url, headers=_CHROME_HEADERS, stream=True)
+                status, hdrs, final_u, body = await _fetch_once()
             except Exception as exc:
                 err_msg = str(exc).lower()
                 if any(sig in err_msg for sig in H2_TRANSPORT_ERROR_SIGNATURES):
-                    resp = await session.get(
-                        current_url,
-                        headers=_CHROME_HEADERS,
-                        http_version=HTTP_VERSION_1_1,
-                        stream=True,
-                    )
+                    status, hdrs, final_u, body = await _fetch_once(HTTP_VERSION_1_1)
                 else:
                     raise
 
-            status = int(resp.status_code)
-            hdrs = {str(k).lower(): str(v) for k, v in dict(resp.headers).items()}
             if status in (301, 302, 303, 307, 308) and hdrs.get("location"):
-                aclose = getattr(resp, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except Exception:
-                        pass
                 next_url = urljoin(current_url, hdrs["location"].strip())
                 current_url = await validate_public_url(next_url)
                 continue
 
-            body = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES)
             return _BoundedHttpResponse(
-                url=str(getattr(resp, "url", None) or current_url),
+                url=final_u,
                 status_code=status,
                 headers=hdrs,
                 content=body,

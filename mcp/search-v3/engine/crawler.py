@@ -211,10 +211,17 @@ class KatanaPipeline:
     ) -> None:
         if record.metadata.canonical_url or record.metadata.open_graph or record.forms:
             return
-        from mcp_server.fetcher import MAX_DOWNLOAD_BYTES, validate_public_url  # noqa: PLC0415
+        from mcp_server.fetcher import (  # noqa: PLC0415
+            MAX_DOWNLOAD_BYTES,
+            _abort_response,
+            _read_bounded_body,
+            decode_bounded_html,
+            validate_public_url,
+        )
 
         async with sem:
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            deadline = asyncio.get_running_loop().time() + 10.0
             try:
                 safe_url = await validate_public_url(record.endpoint)
                 async with AsyncSession(
@@ -223,28 +230,21 @@ class KatanaPipeline:
                     timeout=10.0,
                     allow_redirects=False,
                 ) as session:
-                    resp = await session.get(safe_url, stream=True)
-                    try:
-                        if resp.status_code != 200:
-                            return
-                        content_type = str(resp.headers.get("content-type", "")).lower()
-                        if "html" not in content_type:
-                            return
-                        chunks: list[bytes] = []
-                        total = 0
-                        async for chunk in resp.aiter_content():
-                            if not chunk:
-                                continue
-                            rem = MAX_DOWNLOAD_BYTES - total
-                            if rem <= 0:
-                                break
-                            chunks.append(chunk[:rem])
-                            total += min(len(chunk), rem)
-                        html_text = b"".join(chunks).decode("utf-8", errors="replace")
-                    finally:
-                        aclose = getattr(resp, "aclose", None)
-                        if callable(aclose):
-                            await aclose()
+                    rem = max(0.2, deadline - asyncio.get_running_loop().time())
+                    resp = await asyncio.wait_for(session.get(safe_url, stream=True), timeout=rem)
+                    if resp.status_code != 200:
+                        await _abort_response(resp)
+                        return
+                    raw_ct = str(resp.headers.get("content-type", ""))
+                    if "html" not in raw_ct.lower():
+                        await _abort_response(resp)
+                        return
+                    raw_bytes = await _read_bounded_body(resp, MAX_DOWNLOAD_BYTES, deadline=deadline)
+                    html_text = decode_bounded_html(
+                        raw_bytes,
+                        raw_ct,
+                        getattr(resp, "encoding", None),
+                    )
                     forms, metadata = StructuralSchemaExtractor.extract_from_html(
                         str(resp.url or safe_url), html_text
                     )
