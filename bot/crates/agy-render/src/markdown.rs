@@ -68,7 +68,7 @@ static RE_STRIP_MD_CUSTOM_EMOJI: LazyLock<Option<Regex>> =
 static RE_STRIP_TG_EMOJI_INLINE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"<tg-emoji\s+emoji-id="[0-9]+">([^<\n]*)</tg-emoji>"#).ok());
 static RE_TG_BTN_ROW: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?is)<tg-button-row\b[^>]*>(.*?)</tg-button-row>").ok());
+    LazyLock::new(|| Regex::new(r"(?is)<tg-button-row\b([^>]*)>(.*?)</tg-button-row>").ok());
 static RE_TG_BTN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?is)<tg-button\b([^>]*)>(.*?)</tg-button>"#).ok());
 static RE_ATTR_PAIR: LazyLock<Option<Regex>> =
@@ -2290,19 +2290,117 @@ where
     (!cut.is_empty()).then(|| cut.to_string())
 }
 
+/// Tokenize `<tg-emoji>` HTML tags and `![alt](tg://emoji?id=...)` Markdown inside `<tg-button>` labels
+/// into validated `<tg-emoji emoji-id="DIGITS">...</tg-emoji>` elements while HTML-escaping surrounding text.
+fn sanitize_tg_button_label(raw: &str) -> String {
+    let mut parts: Vec<(usize, usize, String)> = Vec::new();
+    if let Some(re) = RE_RAW_TG_EMOJI.as_ref() {
+        for caps in re.captures_iter(raw) {
+            if let (Some(full), Some(id), Some(alt)) = (caps.get(0), caps.get(1), caps.get(2)) {
+                let alt_dec = decode_basic_entities(alt.as_str());
+                parts.push((
+                    full.start(),
+                    full.end(),
+                    format!(r#"<tg-emoji emoji-id="{}">{}</tg-emoji>"#, id.as_str(), esc(&alt_dec)),
+                ));
+            }
+        }
+    }
+    if let Some(re) = RE_MD_CUSTOM_EMOJI.as_ref() {
+        for caps in re.captures_iter(raw) {
+            if let (Some(full), Some(alt), Some(id)) = (caps.get(0), caps.get(1), caps.get(2)) {
+                if parts.iter().any(|(s, e, _)| full.start() < *e && full.end() > *s) {
+                    continue;
+                }
+                let alt_dec = decode_basic_entities(alt.as_str());
+                parts.push((
+                    full.start(),
+                    full.end(),
+                    format!(r#"<tg-emoji emoji-id="{}">{}</tg-emoji>"#, id.as_str(), esc(&alt_dec)),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return esc(decode_basic_entities(raw).trim());
+    }
+    parts.sort_by_key(|p| p.0);
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut last = 0usize;
+    for (s, e, rep) in parts {
+        if s < last {
+            continue;
+        }
+        out.push_str(&esc(&decode_basic_entities(&raw[last..s])));
+        out.push_str(&rep);
+        last = e;
+    }
+    out.push_str(&esc(&decode_basic_entities(&raw[last..])));
+    out.trim().to_string()
+}
+
+/// Extract custom emoji ID (if any) and clean plain text for classic `InlineKeyboardButton` fallback.
+fn classic_button_text_and_icon(raw: &str) -> (String, Option<String>) {
+    let mut icon_id: Option<String> = None;
+    let mut work = raw.to_string();
+    if let Some(re) = RE_RAW_TG_EMOJI.as_ref() {
+        work = re
+            .replace_all(&work, |caps: &Captures| {
+                if icon_id.is_none() {
+                    if let Some(id) = caps.get(1).map(|m| m.as_str()) {
+                        icon_id = Some(id.to_string());
+                        return String::new();
+                    }
+                }
+                caps.get(2).map_or("", |m| m.as_str()).to_string()
+            })
+            .into_owned();
+    }
+    if let Some(re) = RE_MD_CUSTOM_EMOJI.as_ref() {
+        work = re
+            .replace_all(&work, |caps: &Captures| {
+                if icon_id.is_none() {
+                    if let Some(id) = caps.get(2).map(|m| m.as_str()) {
+                        icon_id = Some(id.to_string());
+                        return String::new();
+                    }
+                }
+                caps.get(1).map_or("", |m| m.as_str()).to_string()
+            })
+            .into_owned();
+    }
+    let clean = decode_basic_entities(&work).trim().to_string();
+    if clean.is_empty() {
+        let fb = decode_basic_entities(
+            &crate::premium::strip_md_custom_emoji(&crate::premium::strip_custom_emoji(raw)),
+        )
+        .trim()
+        .to_string();
+        let label = if !fb.is_empty() {
+            fb
+        } else if icon_id.is_some() {
+            "•".to_string()
+        } else {
+            String::new()
+        };
+        return (label, icon_id);
+    }
+    (clean, icon_id)
+}
+
 fn sanitize_single_tg_button<F>(attrs_raw: &str, label_raw: &str, map_cb: &mut F) -> Option<String>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let label = decode_basic_entities(label_raw).trim().to_string();
-    if label.is_empty() {
+    let label_html = sanitize_tg_button_label(label_raw);
+    if label_html.is_empty() {
         return None;
     }
     let attrs = parse_tag_attrs(attrs_raw);
     let url = attr_val(&attrs, "url");
     let data = attr_val(&attrs, "data");
     let copy_txt = attr_val(&attrs, "text");
-    let style = attr_val(&attrs, "style").filter(|s| matches!(*s, "primary" | "success" | "danger"));
+    let raw_style = attr_val(&attrs, "style").map(str::to_ascii_lowercase);
     let explicit_kind = attr_val(&attrs, "type").map(str::to_ascii_lowercase);
     let kind = explicit_kind.as_deref().unwrap_or_else(|| {
         if url.is_some() {
@@ -2312,6 +2410,9 @@ where
         } else {
             "callback_data"
         }
+    });
+    let style = raw_style.as_deref().filter(|s| {
+        matches!(*s, "primary" | "success" | "danger") || (*s == "link" && kind == "callback_data")
     });
 
     let mut out = String::from("<tg-button");
@@ -2350,7 +2451,7 @@ where
         _ => return None,
     }
     out.push('>');
-    out.push_str(&esc(&label));
+    out.push_str(&label_html);
     out.push_str("</tg-button>");
     Some(out)
 }
@@ -2359,7 +2460,7 @@ fn button_struct_from_tag<F>(attrs_raw: &str, label_raw: &str, map_cb: &mut F) -
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let label = decode_basic_entities(label_raw).trim().to_string();
+    let (label, icon_custom_emoji_id) = classic_button_text_and_icon(label_raw);
     if label.is_empty() {
         return None;
     }
@@ -2386,6 +2487,7 @@ where
             Some(InlineKeyboardButton {
                 text: label,
                 callback_data: Some(safe_data),
+                icon_custom_emoji_id,
                 style,
                 ..Default::default()
             })
@@ -2398,6 +2500,7 @@ where
             Some(InlineKeyboardButton {
                 text: label,
                 url: Some(u.to_string()),
+                icon_custom_emoji_id,
                 style,
                 ..Default::default()
             })
@@ -2412,6 +2515,7 @@ where
                 copy_text: Some(CopyTextButton {
                     text: truncate_utf8_bytes(ct, 256).to_string(),
                 }),
+                icon_custom_emoji_id,
                 style,
                 ..Default::default()
             })
@@ -2422,7 +2526,7 @@ where
 
 /// Sanitize `<tg-button>` / `<tg-button-row>` markup inside Rich Markdown outside fenced code blocks:
 /// enforces Telegram's 64-byte UTF-8 `callback_data` limit via `map_cb` or safe UTF-8 truncation,
-/// validates URLs/labels, and drops empty rows so `sendRichMessage` never fails with `BUTTON_DATA_INVALID`.
+/// validates URLs/labels/align/custom-emoji, and drops empty rows so `sendRichMessage` never fails with `BUTTON_DATA_INVALID`.
 pub fn sanitize_rich_buttons<F>(md: &str, mut map_cb: F) -> String
 where
     F: FnMut(&str) -> Option<String>,
@@ -2440,7 +2544,11 @@ where
         let mut saved_rows: Vec<String> = Vec::new();
         let mut s = row_re
             .replace_all(chunk, |caps: &Captures| {
-                let inner = caps.get(1).map_or("", |m| m.as_str());
+                let row_attrs = parse_tag_attrs(caps.get(1).map_or("", |m| m.as_str()));
+                let align = attr_val(&row_attrs, "align")
+                    .map(str::to_ascii_lowercase)
+                    .filter(|a| matches!(a.as_str(), "left" | "center" | "right"));
+                let inner = caps.get(2).map_or("", |m| m.as_str());
                 let btns: Vec<String> = btn_re
                     .captures_iter(inner)
                     .filter_map(|bc| {
@@ -2454,7 +2562,11 @@ where
                 if btns.is_empty() {
                     String::new()
                 } else {
-                    let row_html = format!("<tg-button-row>\n {}\n</tg-button-row>", btns.join("\n "));
+                    let row_open = match align {
+                        Some(a) => format!(r#"<tg-button-row align="{a}">"#),
+                        None => "<tg-button-row>".to_string(),
+                    };
+                    let row_html = format!("{row_open}\n {}\n</tg-button-row>", btns.join("\n "));
                     let idx = saved_rows.len();
                     saved_rows.push(row_html);
                     format!("\u{E000}TGBROW_{idx}\u{E001}")
@@ -2501,7 +2613,7 @@ where
     let stripped = process_outside_code_fences(md, |chunk| {
         let after_rows = row_re
             .replace_all(chunk, |caps: &Captures| {
-                let inner = caps.get(1).map_or("", |m| m.as_str());
+                let inner = caps.get(2).map_or("", |m| m.as_str());
                 let btns: Vec<InlineKeyboardButton> = btn_re
                     .captures_iter(inner)
                     .filter_map(|bc| {
@@ -3051,5 +3163,26 @@ mod tests {
         assert!(san_mixed.contains(r#"data="askr:222222222222""#));
         assert!(!san_mixed.contains('\u{E000}'));
         assert!(!san_mixed.contains(persian_long));
+
+        // 8. Custom emoji inside <tg-button> (from both <tg-emoji> and ![alt](tg://emoji?id=...))
+        //    plus align="center" preservation and unsafe inner tag escaping
+        let btn_with_emoji = normalize_rich_markdown(
+            "<tg-button-row align=\"center\">\n<tg-button type=\"url\" url=\"https://t.me/share/url\"><tg-emoji emoji-id=\"5884343982816759327\">📤</tg-emoji> اشتراک &lt;شیر&gt;</tg-button>\n<tg-button type=\"callback_data\" style=\"success\" data=\"ask:add\"><tg-emoji emoji-id=\"5235472087652510235\">➕</tg-emoji> <b>افزودن</b></tg-button>\n</tg-button-row>",
+        );
+        let san_emoji = sanitize_rich_buttons(&btn_with_emoji, |_| None);
+        assert!(san_emoji.contains(r#"<tg-button-row align="center">"#));
+        assert!(san_emoji.contains(r#"<tg-emoji emoji-id="5884343982816759327">📤</tg-emoji> اشتراک &lt;شیر&gt;"#));
+        assert!(san_emoji.contains(r#"<tg-emoji emoji-id="5235472087652510235">➕</tg-emoji> &lt;b&gt;افزودن&lt;/b&gt;"#));
+        let (_, mk_emoji) = extract_tg_button_rows(&san_emoji, |_| None);
+        let kb_emoji = mk_emoji.unwrap();
+        assert_eq!(kb_emoji.inline_keyboard[0][0].icon_custom_emoji_id.as_deref(), Some("5884343982816759327"));
+        assert_eq!(kb_emoji.inline_keyboard[0][0].text, "اشتراک <شیر>");
+        assert_eq!(kb_emoji.inline_keyboard[0][1].icon_custom_emoji_id.as_deref(), Some("5235472087652510235"));
+        // 9. Emoji-only classic button preserves icon_custom_emoji_id and non-empty fallback label
+        let emoji_only = "<tg-button-row><tg-button type=\"callback_data\" data=\"ask:add\">![](tg://emoji?id=5235472087652510235)</tg-button></tg-button-row>";
+        let (_, mk_eo) = extract_tg_button_rows(emoji_only, |_| None);
+        let kb_eo = mk_eo.expect("emoji-only classic button must not be dropped");
+        assert!(!kb_eo.inline_keyboard[0][0].text.is_empty());
+        assert_eq!(kb_eo.inline_keyboard[0][0].icon_custom_emoji_id.as_deref(), Some("5235472087652510235"));
     }
 }
