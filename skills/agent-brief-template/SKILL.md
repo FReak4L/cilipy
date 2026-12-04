@@ -31,6 +31,7 @@ SHARED STATE: read ai-memory for <topic> first; store final decisions with title
 Checklist before sending
 - Could a competent stranger do this with only the brief? If not, add the missing fact.
 - Is ownership disjoint from every other worker's? Is "done" testable?
-- No secrets in the brief (swarm briefs are public on the board). Point to a file path instead.
+- No secrets in the brief (briefs and shared boards can be visible across workers). Point to a file path instead.
+- Default to `invoke_subagent` (or `.parallel/` workers); NEVER invoke `/swarm` unless the user explicitly requested `/swarm`.
 - One task per brief. If you wrote "and also", consider a second worker.
 - Ask for evidence, not reassurance.

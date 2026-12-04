@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
-# Begin one task of an inline plan execution in a single call: extract the
-# task's brief (via subagent-driven-development's task-brief, so both skills
-# share one workspace) and record BASE, the commit the task's review range is
-# cut from. One tool call instead of two, because every call in an inline
-# session is a turn that re-reads the whole context.
-#
-# Usage: task-start PLAN_FILE TASK_NUMBER
-# Prints:
-#   brief: <path to the task's brief file>
-#   base:  <full SHA of HEAD>
+# Self-contained inline plan task starter (works in both git and non-git workspaces).
+# Extracts `### Task N:` from PLAN_FILE into a collision-free per-plan+workspace scratch dir:
+#   brief: <path to extracted task brief>
+#   base:  <HEAD commit SHA or "nogit">
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
@@ -18,15 +12,45 @@ fi
 
 plan=$1
 n=$2
-sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
+if [ ! -f "$plan" ]; then
+  echo "task-start: plan file not found: $plan" >&2
+  exit 1
+fi
+if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+  echo "task-start: TASK_NUMBER must be a positive integer, got: $n" >&2
+  exit 2
+fi
 
-# BASE comes from the same repository the brief is written into (sdd-repo
-# also refuses one with no commit yet), not from the bare cwd.
-repo=$("${BASH:-bash}" "$sdd/sdd-repo" --with-commit)
-out=$("$sdd/task-brief" "$plan" "$n")
-brief=$(printf '%s\n' "$out" | sed -n 's/^wrote \(.*\): [0-9][0-9]* lines$/\1/p')
-[ -n "$brief" ] || { echo "task-brief did not report a path: $out" >&2; exit 1; }
-base=$(git -C "$repo" rev-parse --verify HEAD)
+if repo=$(git rev-parse --show-toplevel 2>/dev/null); then
+  base=$(git -C "$repo" rev-parse --verify -q HEAD 2>/dev/null || echo "unborn")
+  ws_id="$repo"
+else
+  base="nogit"
+  ws_id="$(pwd -P)"
+fi
+
+plan_abs="$(cd "$(dirname "$plan")" && pwd -P)/$(basename "$plan")"
+plan_slug=$(basename "$plan" .md | tr -cs 'A-Za-z0-9._-' '_')
+key_hash=$(printf '%s\0%s' "$ws_id" "$plan_abs" | sha256sum | cut -c1-12)
+ws="${TMPDIR:-/tmp}/plan-runs/${plan_slug}-${key_hash}"
+mkdir -p "$ws"
+brief="$ws/task-${n}.md"
+
+# Extract from `### Task <N>:` (or `## Task <N>:`) up to the next `### Task ` / `## Task ` heading.
+awk -v n="$n" '
+  BEGIN { found=0; pat="^#{2,3}[[:space:]]+Task[[:space:]]+" n "([[:space:]:.-]|$)" }
+  $0 ~ pat { found=1; print; next }
+  found && /^#{2,3}[[:space:]]+Task[[:space:]]+[0-9]+/ { exit }
+  found { print }
+  END { if (!found) exit 3 }
+' "$plan" > "$brief" || {
+  rc=$?
+  rm -f "$brief"
+  if [ "$rc" -eq 3 ]; then
+    echo "task-start: Task $n heading not found in $plan" >&2
+  fi
+  exit "$rc"
+}
 
 echo "brief: $brief"
 echo "base: $base"

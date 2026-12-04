@@ -13,4 +13,5 @@ WEB_SEARCH:
 
 LIB_DOCS: before coding against 3rd-party lib -> context7.resolve-library-id -> query-docs. NEVER invent APIs.
 WORKSPACE_CODE: use gortex/openhands, NEVER web search. NEVER send secrets to search/fetch_url.
+FALLBACK: if search-v3/context7 unavailable -> use built-in search_web or local repo docs; label unverified gaps UNKNOWN.
 </search_router>

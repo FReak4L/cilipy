@@ -156,6 +156,100 @@ fn leading_spaces(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
 }
 
+/// Strip an unquoted YAML `# comment` (YAML 1.2: `#` at start or preceded by whitespace outside quotes).
+fn strip_inline_yaml_comment(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                    return val[..i].trim_end();
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    val.trim_end()
+}
+
+/// Split a YAML flow-sequence interior (`"a, b", c, 'd, e'`) on unquoted commas.
+fn split_yaml_flow_list(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b',' => {
+                    let seg = inner[start..i].trim();
+                    if !seg.is_empty() {
+                        items.push(unquote_yaml_scalar(seg));
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(unquote_yaml_scalar(tail));
+    }
+    items
+}
+
+fn is_block_scalar_indicator(val: &str) -> bool {
+    matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+")
+}
+
 fn parse_yaml_block(lines: &[&str], start: usize, min_indent: usize) -> (Map<String, Value>, usize) {
     let mut result = Map::new();
     let mut i = start;
@@ -181,9 +275,9 @@ fn parse_yaml_block(lines: &[&str], start: usize, min_indent: usize) -> (Map<Str
             continue;
         };
         let key = raw_key.trim().to_string();
-        let val_part = rest.trim();
+        let val_part = strip_inline_yaml_comment(rest.trim());
 
-        if matches!(val_part, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+        if is_block_scalar_indicator(val_part) {
             let is_folded = val_part.starts_with('>');
             i += 1;
             let mut block_lines: Vec<String> = Vec::new();
@@ -264,7 +358,8 @@ fn parse_yaml_block(lines: &[&str], start: usize, min_indent: usize) -> (Map<Str
                         if kindent < next_indent || !kstripped.starts_with("- ") {
                             break;
                         }
-                        items.push(Value::String(unquote_yaml_scalar(&kstripped[2..])));
+                        let item_val = strip_inline_yaml_comment(kstripped[2..].trim());
+                        items.push(Value::String(unquote_yaml_scalar(item_val)));
                         k += 1;
                     }
                     result.insert(key, Value::Array(items));
@@ -282,17 +377,41 @@ fn parse_yaml_block(lines: &[&str], start: usize, min_indent: usize) -> (Map<Str
             let arr = if inner.is_empty() {
                 Vec::new()
             } else {
-                inner
-                    .split(',')
-                    .filter(|item| !item.trim().is_empty())
-                    .map(|item| Value::String(unquote_yaml_scalar(item)))
+                split_yaml_flow_list(inner)
+                    .into_iter()
+                    .map(Value::String)
                     .collect()
             };
             result.insert(key, Value::Array(arr));
+            i += 1;
         } else {
-            result.insert(key, Value::String(unquote_yaml_scalar(val_part)));
+            let mut scalar = unquote_yaml_scalar(val_part);
+            let is_quoted = (val_part.starts_with('"') && val_part.ends_with('"') && val_part.len() >= 2)
+                || (val_part.starts_with('\'') && val_part.ends_with('\'') && val_part.len() >= 2);
+            i += 1;
+            // Fold indented multi-line plain scalar continuations (YAML 1.2)
+            if !is_quoted {
+                while i < n {
+                    let cline = lines[i];
+                    let cstripped = cline.trim();
+                    if cstripped.is_empty() || cstripped.starts_with('#') {
+                        break;
+                    }
+                    if leading_spaces(cline) <= indent {
+                        break;
+                    }
+                    let cont = strip_inline_yaml_comment(cstripped);
+                    if !cont.is_empty() {
+                        if !scalar.is_empty() {
+                            scalar.push(' ');
+                        }
+                        scalar.push_str(cont);
+                    }
+                    i += 1;
+                }
+            }
+            result.insert(key, Value::String(scalar));
         }
-        i += 1;
     }
 
     (result, i)
@@ -300,22 +419,51 @@ fn parse_yaml_block(lines: &[&str], start: usize, min_indent: usize) -> (Map<Str
 
 /// Parse YAML frontmatter from `SKILL.md` content, returning `(metadata_map, markdown_body)`.
 pub fn parse_skill_frontmatter(text: &str) -> (Map<String, Value>, String) {
-    let clean = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    if !clean.starts_with("---\n") {
+    let clean = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let lines: Vec<&str> = clean.split('\n').collect();
+    if lines.is_empty() || lines[0].trim() != "---" || leading_spaces(lines[0]) != 0 {
         return (Map::new(), clean);
     }
-    let Some(rel_end) = clean[3..].find("\n---") else {
+
+    let mut close_line_idx: Option<usize> = None;
+    let mut in_block_scalar: Option<usize> = None;
+    for (idx, &line) in lines.iter().enumerate().skip(1) {
+        let stripped = line.trim();
+        let indent = leading_spaces(line);
+        if let Some(parent_indent) = in_block_scalar {
+            if stripped.is_empty() || indent > parent_indent {
+                continue;
+            }
+            in_block_scalar = None;
+        }
+        if indent == 0 && (stripped == "---" || stripped == "...") {
+            close_line_idx = Some(idx);
+            break;
+        }
+        if let Some((_, rest)) = stripped.split_once(':') {
+            let val = strip_inline_yaml_comment(rest.trim());
+            if is_block_scalar_indicator(val) {
+                in_block_scalar = Some(indent);
+            }
+        }
+    }
+
+    let Some(end_idx) = close_line_idx else {
         return (Map::new(), clean);
     };
-    let end_idx = 3 + rel_end;
-    let after_marker = end_idx + 4;
-    if after_marker < clean.len() && !clean[after_marker..].starts_with('\n') {
-        return (Map::new(), clean);
-    }
-    let fm_slice = if end_idx >= 4 { &clean[4..end_idx] } else { "" };
-    let fm_lines: Vec<&str> = fm_slice.lines().collect();
-    let (meta, _) = parse_yaml_block(&fm_lines, 0, 0);
-    let body = clean[after_marker..].trim_start_matches('\n').to_string();
+    let fm_lines = &lines[1..end_idx];
+    let (meta, _) = parse_yaml_block(fm_lines, 0, 0);
+    let body = if end_idx + 1 < lines.len() {
+        lines[end_idx + 1..]
+            .join("\n")
+            .trim_start_matches('\n')
+            .to_string()
+    } else {
+        String::new()
+    };
     (meta, body)
 }
 
@@ -375,6 +523,26 @@ fn extract_skill_metadata(
     Ok((name, description, category, preview))
 }
 
+fn find_skill_md(dir: &Path) -> Option<PathBuf> {
+    let primary = dir.join("SKILL.md");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        if fname.to_string_lossy().eq_ignore_ascii_case("skill.md") {
+            let p = entry.path();
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn installed_skill_names(base: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
     if !base.is_dir() {
@@ -389,7 +557,7 @@ fn installed_skill_names(base: &Path) -> HashSet<String> {
             continue;
         }
         let path = entry.path();
-        if path.is_dir() && path.join("SKILL.md").is_file() {
+        if path.is_dir() && find_skill_md(&path).is_some() {
             names.insert(name);
         }
     }
@@ -425,10 +593,9 @@ pub fn list_installed_skills(skills_dir: &Path) -> Result<Vec<InstalledSkill>> {
         if dir_name.starts_with('.') || !entry.is_dir() {
             continue;
         }
-        let skill_md = entry.join("SKILL.md");
-        if !skill_md.is_file() {
+        let Some(skill_md) = find_skill_md(&entry) else {
             continue;
-        }
+        };
         match extract_skill_metadata(&skill_md, dir_name)
             .and_then(|(name, description, category, _)| Ok((name, description, category, fs::metadata(&skill_md)?.len())))
         {
@@ -474,10 +641,13 @@ pub fn get_installed_skill(name: &str, skills_dir: &Path) -> Result<Option<Insta
             "Refusing symlink outside skills directory: {safe_name}"
         )));
     }
-    let skill_md = resolved.join("SKILL.md");
-    if !resolved.is_dir() || !skill_md.is_file() {
+    let Some(skill_md) = (if resolved.is_dir() {
+        find_skill_md(&resolved)
+    } else {
+        None
+    }) else {
         return Ok(None);
-    }
+    };
     let (parsed_name, description, category, preview) =
         extract_skill_metadata(&skill_md, &safe_name)
             .map_err(|e| BridgeError::io(format!("reading {}", skill_md.display()), e))?;
@@ -1646,5 +1816,58 @@ for raw in sys.stdin:
         let (meta2, body2) = parse_skill_frontmatter("---\n---");
         assert!(meta2.is_empty());
         assert_eq!(body2, "");
+    }
+    #[test]
+    fn parse_skill_frontmatter_handles_yaml_edge_cases_and_case_insensitive_lookup() {
+        // Trailing spaces on delimiter, `...` terminator, `---` inside indented block scalar,
+        // quoted commas in flow lists, inline comments, and multi-line plain scalars.
+        let doc = concat!(
+            "\u{feff}---   \r\n",
+            "name: demo-skill # inline comment\r\n",
+            "description: First line of summary\r\n",
+            "  continued on second line # comment\r\n",
+            "notes: |\r\n",
+            "  line one\r\n",
+            "  ---\r\n",
+            "  line two\r\n",
+            "tags: [\"alpha, beta\", 'gamma, delta', plain] # trailing\r\n",
+            "...  \r\n",
+            "# Heading\r\n",
+            "Body text\r\n",
+        );
+        let (meta, body) = parse_skill_frontmatter(doc);
+        assert_eq!(meta.get("name").and_then(Value::as_str), Some("demo-skill"));
+        assert_eq!(
+            meta.get("description").and_then(Value::as_str),
+            Some("First line of summary continued on second line")
+        );
+        assert_eq!(
+            meta.get("notes").and_then(Value::as_str),
+            Some("line one\n---\nline two")
+        );
+        let tags: Vec<&str> = meta
+            .get("tags")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(tags, vec!["alpha, beta", "gamma, delta", "plain"]);
+        assert_eq!(body, "# Heading\nBody text\n");
+
+        // Case-insensitive skill.md lookup
+        let dir = tempfile::tempdir().unwrap();
+        let sdir = dir.path().join("lowercase-skill");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("skill.md"),
+            "---\nname: lowercase-skill\ndescription: Works\n---\n# Hi\n",
+        )
+        .unwrap();
+        let list = list_installed_skills(dir.path()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "lowercase-skill");
+        let detail = get_installed_skill("lowercase-skill", dir.path()).unwrap().unwrap();
+        assert_eq!(detail.description, "Works");
     }
 }

@@ -275,6 +275,7 @@ pub struct TurnRuntimeState {
     denial_streak: AtomicUsize,
     mcp_calls: AtomicUsize,
     dirty_since_verify: AtomicBool,
+    dirty_epoch: AtomicUsize,
 }
 
 impl TurnRuntimeState {
@@ -296,28 +297,31 @@ impl TurnRuntimeState {
             denial_streak: AtomicUsize::new(0),
             mcp_calls: AtomicUsize::new(0),
             dirty_since_verify: AtomicBool::new(false),
+            dirty_epoch: AtomicUsize::new(0),
         }
     }
 
     pub fn update_file_slots(&self, path: &Path, content: &str) {
+        let key = crate::openhands::normalize_destination_key(path);
         let slots = extract_slot_markers_from_text(content);
         if let Ok(mut map) = self.open_slots.lock() {
             if slots.is_empty() {
-                map.remove(path);
+                map.remove(&key);
             } else {
-                map.insert(path.to_path_buf(), slots.clone());
+                map.insert(key.clone(), slots.clone());
             }
         }
         if !slots.is_empty() {
             if let Ok(mut act) = self.active_slot_target.lock() {
-                *act = Some(path.to_path_buf());
+                *act = Some(key);
             }
         }
     }
 
     pub fn set_active_slot_target(&self, path: &Path) {
+        let key = crate::openhands::normalize_destination_key(path);
         if let Ok(mut act) = self.active_slot_target.lock() {
-            *act = Some(path.to_path_buf());
+            *act = Some(key);
         }
     }
 
@@ -372,6 +376,10 @@ impl TurnRuntimeState {
         self.edit_history.record_before_write(path);
     }
 
+    pub fn record_edit_prior_bytes(&self, path: &Path, prior: Vec<u8>) {
+        self.edit_history.record_prior_bytes(path, prior);
+    }
+
     pub fn undo_edit(&self, path: &Path) -> std::result::Result<String, String> {
         self.edit_history.undo_last(path)
     }
@@ -385,10 +393,11 @@ impl TurnRuntimeState {
     }
 
     fn record_file_baseline(&self, path: &Path) {
-        if let Ok(meta) = std::fs::metadata(path) {
+        let key = crate::openhands::normalize_destination_key(path);
+        if let Ok(meta) = std::fs::metadata(&key) {
             let sig = (meta.modified().ok(), meta.len());
             if let Ok(mut map) = self.read_baselines.lock() {
-                map.insert(path.to_path_buf(), sig);
+                map.insert(key, sig);
             }
         }
     }
@@ -396,14 +405,15 @@ impl TurnRuntimeState {
     /// Returns `Err(reason)` if `path` was previously read during this turn and has since been
     /// modified externally on disk (Hermes read-baseline stale-clobber guard).
     fn check_file_baseline(&self, path: &Path) -> std::result::Result<(), String> {
+        let key = crate::openhands::normalize_destination_key(path);
         let prev = {
             let map = self.read_baselines.lock().ok();
-            map.and_then(|m| m.get(path).copied())
+            map.and_then(|m| m.get(&key).copied())
         };
         let Some((prev_mtime, prev_len)) = prev else {
             return Ok(());
         };
-        if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(meta) = std::fs::metadata(&key) {
             let cur_mtime = meta.modified().ok();
             let cur_len = meta.len();
             if cur_mtime != prev_mtime || cur_len != prev_len {
@@ -442,6 +452,11 @@ impl TurnRuntimeState {
 
     pub fn record_file_mutated(&self) {
         self.dirty_since_verify.store(true, Ordering::SeqCst);
+        self.dirty_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn dirty_epoch(&self) -> usize {
+        self.dirty_epoch.load(Ordering::SeqCst)
     }
 
     pub fn clear_dirty(&self) {
@@ -1607,10 +1622,14 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "multi_edit",
-                "description": "Apply up to 25 surgical text edits across one or more files in ONE tool call (records EditHistory snapshots for undo_edit, checks baselines, writes atomically, and runs syntax checks).",
+                "description": "Apply up to 25 surgical text edits across one or more files in ONE tool call (records EditHistory snapshots, checks baselines, writes atomically with all-or-nothing batch rollback when atomic=true [default], and runs syntax checks).",
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "atomic": {
+                            "type": "boolean",
+                            "description": "Roll back all already-written edits in this batch if any edit fails (default true)"
+                        },
                         "edits": {
                             "type": "array",
                             "description": "Ordered list of edits: {path, target, replacement, replace_all?}",
@@ -1734,16 +1753,18 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "git_ops",
-                "description": "First-class Git workflow tool: inspect status, diff (staged/stat/path), log, branches, create a safe stash checkpoint, or restore a single file.",
+                "description": "First-class Git workflow tool: inspect status, diff (staged/stat/path), log, branches, create/list/restore non-destructive stash checkpoints, or restore a single file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["status", "diff", "log", "branch", "checkpoint", "restore"], "description": "Git operation" },
+                        "action": { "type": "string", "enum": ["status", "diff", "log", "branch", "checkpoint", "list_checkpoints", "restore_checkpoint", "restore"], "description": "Git operation" },
                         "path": { "type": "string", "description": "Optional file path for diff or required path for restore" },
                         "staged": { "type": "boolean", "description": "Show staged diff (default false)" },
                         "stat": { "type": "boolean", "description": "Show --stat summary for diff (default false)" },
                         "limit": { "type": "integer", "description": "Commit count for log (default 15, max 50)" },
-                        "message": { "type": "string", "description": "Label for action='checkpoint'" }
+                        "message": { "type": "string", "description": "Label for action='checkpoint'" },
+                        "ref": { "type": "string", "description": "Checkpoint ref for action='restore_checkpoint' (default 'stash@{0}')" },
+                        "pop": { "type": "boolean", "description": "Pop instead of apply for action='restore_checkpoint' (default false)" }
                     },
                     "required": ["action"]
                 }
@@ -1753,11 +1774,11 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "task_tracker",
-                "description": "OpenHands structured task planner & milestone tracker (preserved across context compaction). Use command='plan' to set tasks, 'update' to change one task's status/notes, or 'view' to inspect.",
+                "description": "OpenHands structured task planner & milestone tracker (preserved across context compaction). Use command='plan' to set tasks, 'add' to append a task, 'update' to change status/title/notes, 'remove' to drop a task, or 'view' to inspect.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "enum": ["view", "plan", "update"], "description": "Tracker action" },
+                        "command": { "type": "string", "enum": ["view", "plan", "add", "update", "remove"], "description": "Tracker action" },
                         "task_list": {
                             "type": "array",
                             "description": "Full task list for command='plan'",
@@ -1772,9 +1793,10 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
                                 "required": ["title"]
                             }
                         },
-                        "id": { "type": "string", "description": "Task id for command='update'" },
-                        "status": { "type": "string", "enum": ["todo", "in_progress", "done", "blocked"], "description": "New status for command='update'" },
-                        "notes": { "type": "string", "description": "Optional notes for command='update'" }
+                        "id": { "type": "string", "description": "Task id for add/update/remove" },
+                        "title": { "type": "string", "description": "Task title for add/update" },
+                        "status": { "type": "string", "enum": ["todo", "in_progress", "done", "blocked"], "description": "Task status for add/update" },
+                        "notes": { "type": "string", "description": "Optional notes for add/update" }
                     },
                     "required": ["command"]
                 }
@@ -2618,7 +2640,12 @@ pub fn is_parallel_safe_call(name: &str, args: &Value) -> bool {
         "git_ops" => args
             .get("action")
             .and_then(Value::as_str)
-            .is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "status" | "diff" | "log" | "branch")),
+            .is_some_and(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "status" | "diff" | "log" | "branch" | "list_checkpoints"
+                )
+            }),
         "task_tracker" => args
             .get("command")
             .and_then(Value::as_str)
@@ -2702,6 +2729,7 @@ pub async fn execute_agent_tool_with_state(
             })
         });
 
+        let pre_epoch = state.dirty_epoch();
         let out = run_execute_code(
             &CodeExecRequest {
                 code,
@@ -2716,15 +2744,16 @@ pub async fn execute_agent_tool_with_state(
         .await;
         if out.contains("Exit code: 0 (")
             && !state.has_open_slots()
-            && (out.contains("rpc_calls=0/")
-                || code.contains("py_compile")
+            && state.dirty_epoch() == pre_epoch
+            && !code.contains("verify_project")
+            && (code.contains("py_compile")
                 || code.contains("ast.parse")
                 || code.contains("unittest")
                 || code.contains("pytest")
                 || code.contains("assert ")
-                || code.contains("subprocess")
-                || code.contains("php ")
-                || code.contains("node "))
+                || code.contains("subprocess.run(")
+                || code.contains("subprocess.check_call(")
+                || code.contains("subprocess.check_output("))
         {
             state.clear_dirty();
         }
@@ -3007,7 +3036,7 @@ async fn execute_core_agent_tool(
             );
             opts.force_sandbox = force_sandbox;
             let outcome = run_exec_command(&opts).await;
-            if outcome.exit_code == Some(0) {
+            if outcome.exit_code == Some(0) && is_verification_command(&cmd_str) {
                 state.clear_dirty();
             }
             compact_tool_output(&outcome.format_for_agent(), active_tool_output_cap())
@@ -3193,102 +3222,368 @@ async fn execute_core_agent_tool(
             if arr.is_empty() {
                 return "Error: 'edits' array must not be empty.".to_string();
             }
+            let atomic = args.get("atomic").and_then(Value::as_bool).unwrap_or(true);
             let mut results = Vec::with_capacity(arr.len().min(25));
             let mut ok_count = 0usize;
             let mut fail_count = 0usize;
-            for (idx, item) in arr.iter().take(25).enumerate() {
-                let raw = item
-                    .get("path")
-                    .or_else(|| item.get("file"))
-                    .or_else(|| item.get("file_path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let target = item
-                    .get("target")
-                    .or_else(|| item.get("old_str"))
-                    .or_else(|| item.get("old_text"))
-                    .or_else(|| item.get("search"))
-                    .or_else(|| item.get("find"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let replacement = item
-                    .get("replacement")
-                    .or_else(|| item.get("new_str"))
-                    .or_else(|| item.get("new_text"))
-                    .or_else(|| item.get("replace"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let replace_all = item.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-                if raw.trim().is_empty() || target.is_empty() {
-                    fail_count += 1;
-                    results.push(format!("#{}: ERROR missing path or target/old_str", idx + 1));
-                    continue;
+
+            if atomic {
+                struct StagedFile {
+                    orig: String,
+                    cur: String,
+                    pre_diag: Option<String>,
                 }
-                let path = match resolve_tool_path(raw, &cfg.cwd, &cfg.workspace_root, cfg.allow_root, true) {
-                    Ok(p) => p,
-                    Err(e) => {
+                let mut staged: HashMap<PathBuf, StagedFile> = HashMap::new();
+                let mut staged_order: Vec<PathBuf> = Vec::new();
+                let mut edit_outcomes: Vec<(usize, String, PathBuf, String)> = Vec::new();
+
+                for (idx, item) in arr.iter().take(25).enumerate() {
+                    let raw = item
+                        .get("path")
+                        .or_else(|| item.get("file"))
+                        .or_else(|| item.get("file_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let target = item
+                        .get("target")
+                        .or_else(|| item.get("old_str"))
+                        .or_else(|| item.get("old_text"))
+                        .or_else(|| item.get("search"))
+                        .or_else(|| item.get("find"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let replacement = item
+                        .get("replacement")
+                        .or_else(|| item.get("new_str"))
+                        .or_else(|| item.get("new_text"))
+                        .or_else(|| item.get("replace"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let replace_all = item.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+                    if raw.trim().is_empty() || target.is_empty() {
                         fail_count += 1;
-                        results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
+                        results.push(format!("#{}: ERROR missing path or target/old_str", idx + 1));
                         continue;
                     }
-                };
-                if let Err(stale_err) = state.check_file_baseline(&path) {
-                    fail_count += 1;
-                    results.push(format!("#{} ({raw}): ERROR {stale_err}", idx + 1));
-                    continue;
-                }
-                let existing = match tokio::fs::read_to_string(&path).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        fail_count += 1;
-                        results.push(format!("#{} ({raw}): ERROR reading: {e}", idx + 1));
-                        continue;
-                    }
-                };
-                let pre_diag = fast_syntax_check(&path, &existing).await;
-                let matches = existing.matches(target).count();
-                let updated_res: std::result::Result<(String, String), String> = if matches == 1 {
-                    Ok((existing.replacen(target, replacement, 1), "1 exact match".to_string()))
-                } else if matches > 1 && replace_all {
-                    Ok((existing.replace(target, replacement), format!("{matches} occurrences")))
-                } else if matches > 1 {
-                    Err(format!("ambiguous target ({matches} matches); pass replace_all=true or more context"))
-                } else if let Some(fuzzy_out) = fuzzy_trimmed_line_replace(&existing, target, replacement) {
-                    Ok((fuzzy_out, "fuzzy trimmed-line match".to_string()))
-                } else {
-                    let hint = find_nearest_lines_hint(&existing, target);
-                    Err(format!("target text not found{hint}"))
-                };
-                match updated_res {
-                    Ok((updated, desc)) => {
-                        state.record_edit_snapshot(&path);
-                        if let Err(e) = atomic_write_text(&path, &updated).await {
+                    let path = match resolve_tool_path(raw, &cfg.cwd, &cfg.workspace_root, cfg.allow_root, true) {
+                        Ok(p) => p,
+                        Err(e) => {
                             fail_count += 1;
-                            results.push(format!("#{} ({raw}): ERROR write: {e}", idx + 1));
+                            results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
                             continue;
                         }
-                        state.record_file_baseline(&path);
-                        state.record_file_mutated();
-                        state.update_file_slots(&path, &updated);
-                        let post_diag = fast_syntax_check(&path, &updated).await;
-                        let diag_note = match (pre_diag, post_diag) {
-                            (_, None) => String::new(),
-                            (Some(pre), Some(post)) if pre == post => String::new(),
-                            (_, Some(post)) => format!(" [syntax warning: {post}]"),
+                    };
+                    let stage_key = crate::openhands::normalize_destination_key(&path);
+                    if !staged.contains_key(&stage_key) {
+                        if let Err(stale_err) = state.check_file_baseline(&stage_key) {
+                            fail_count += 1;
+                            results.push(format!("#{} ({raw}): ERROR {stale_err}", idx + 1));
+                            continue;
+                        }
+                        let existing = match tokio::fs::read_to_string(&stage_key).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                fail_count += 1;
+                                results.push(format!("#{} ({raw}): ERROR reading: {e}", idx + 1));
+                                continue;
+                            }
                         };
-                        ok_count += 1;
-                        results.push(format!("#{} ({raw}): OK ({desc}){diag_note}", idx + 1));
+                        let pre_diag = fast_syntax_check(&stage_key, &existing).await;
+                        staged_order.push(stage_key.clone());
+                        staged.insert(
+                            stage_key.clone(),
+                            StagedFile {
+                                cur: existing.clone(),
+                                orig: existing,
+                                pre_diag,
+                            },
+                        );
                     }
-                    Err(e) => {
-                        fail_count += 1;
-                        results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
+                    let entry = staged.get_mut(&stage_key).unwrap();
+                    let matches = entry.cur.matches(target).count();
+                    let updated_res: std::result::Result<(String, String), String> = if matches == 1 {
+                        Ok((entry.cur.replacen(target, replacement, 1), "1 exact match".to_string()))
+                    } else if matches > 1 && replace_all {
+                        Ok((entry.cur.replace(target, replacement), format!("{matches} occurrences")))
+                    } else if matches > 1 {
+                        Err(format!("ambiguous target ({matches} matches); pass replace_all=true or more context"))
+                    } else if let Some(fuzzy_out) = fuzzy_trimmed_line_replace(&entry.cur, target, replacement) {
+                        Ok((fuzzy_out, "fuzzy trimmed-line match".to_string()))
+                    } else {
+                        let hint = find_nearest_lines_hint(&entry.cur, target);
+                        Err(format!("target text not found{hint}"))
+                    };
+                    match updated_res {
+                        Ok((updated, desc)) => {
+                            entry.cur = updated;
+                            edit_outcomes.push((idx + 1, raw.to_string(), stage_key, desc));
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
+                        }
                     }
                 }
+
+                if fail_count > 0 {
+                    for (n, raw, _, desc) in edit_outcomes {
+                        results.push(format!("#{n} ({raw}): STAGED ({desc}, not written due to batch error)"));
+                    }
+                    return format!(
+                        "multi_edit summary: 0 committed, {fail_count} failed\n[ATOMIC ROLLBACK: aborted before writing any file because {fail_count} edit(s) failed]\n{}",
+                        results.join("\n")
+                    );
+                }
+
+                // Phase 2: verify every staged file still matches its staged original right before writing,
+                // and commit with a cancel-safe & conflict-safe Drop guard (restoring symlinks on rollback).
+                fn restore_path_entry(p: &Path, orig: &str, symlink_target: Option<&Path>) -> std::result::Result<(), String> {
+                    if let Some(target) = symlink_target {
+                        #[cfg(unix)]
+                        {
+                            let _ = std::fs::remove_file(p);
+                            return std::os::unix::fs::symlink(target, p)
+                                .map_err(|e| format!("recreate symlink: {e}"));
+                        }
+                    }
+                    std::fs::write(p, orig.as_bytes()).map_err(|e| e.to_string())
+                }
+                struct AtomicCommitGuard {
+                    written: Vec<(PathBuf, String, String, Option<PathBuf>)>,
+                    disarmed: bool,
+                }
+                impl Drop for AtomicCommitGuard {
+                    fn drop(&mut self) {
+                        if self.disarmed {
+                            return;
+                        }
+                        for (p, orig, expected_written, symlink_target) in self.written.iter().rev() {
+                            if let Ok(cur_disk) = std::fs::read_to_string(p) {
+                                if cur_disk == *expected_written {
+                                    let _ = restore_path_entry(p, orig, symlink_target.as_deref());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut guard = AtomicCommitGuard {
+                    written: Vec::with_capacity(staged_order.len()),
+                    disarmed: false,
+                };
+                let mut write_err: Option<(PathBuf, String)> = None;
+                for p in &staged_order {
+                    let sf = staged.get(p).unwrap();
+                    let orig_symlink_target = std::fs::read_link(p).ok();
+                    match tokio::fs::read_to_string(p).await {
+                        Ok(cur_disk) if cur_disk != sf.orig => {
+                            write_err = Some((
+                                p.clone(),
+                                "external modification detected before commit; aborted to protect newer save".to_string(),
+                            ));
+                            break;
+                        }
+                        Err(e) => {
+                            write_err = Some((p.clone(), format!("pre-commit read check failed: {e}")));
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                    match atomic_write_text(p, &sf.cur).await {
+                        Ok(()) => {
+                            guard.written.push((p.clone(), sf.orig.clone(), sf.cur.clone(), orig_symlink_target));
+                        }
+                        Err(e) => {
+                            write_err = Some((p.clone(), e));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((failed_path, err_msg)) = write_err {
+                    let mut rollback_errs = Vec::new();
+                    let mut unresolved_paths = Vec::new();
+                    let rolled_count = guard.written.len();
+                    for (orig_path, orig_content, expected_written, symlink_target) in guard.written.iter().rev() {
+                        match tokio::fs::read_to_string(orig_path).await {
+                            Ok(cur_disk) if cur_disk != *expected_written => {
+                                rollback_errs.push(format!(
+                                    "{}: skipped restore (external save detected; preserved newer content)",
+                                    orig_path.display()
+                                ));
+                            }
+                            Ok(_) => {
+                                let restore_res = if symlink_target.is_some() {
+                                    restore_path_entry(orig_path, orig_content, symlink_target.as_deref())
+                                } else {
+                                    atomic_write_text(orig_path, orig_content).await
+                                };
+                                if let Err(e) = restore_res {
+                                    state.record_edit_prior_bytes(orig_path, orig_content.as_bytes().to_vec());
+                                    state.record_file_baseline(orig_path);
+                                    state.record_file_mutated();
+                                    state.update_file_slots(orig_path, expected_written);
+                                    unresolved_paths.push(orig_path.display().to_string());
+                                    rollback_errs.push(format!("{}: restore failed: {e}", orig_path.display()));
+                                } else {
+                                    state.record_file_baseline(orig_path);
+                                    state.update_file_slots(orig_path, orig_content);
+                                }
+                            }
+                            Err(e) => {
+                                state.record_file_mutated();
+                                unresolved_paths.push(orig_path.display().to_string());
+                                rollback_errs.push(format!("{}: read check failed: {e}", orig_path.display()));
+                            }
+                        }
+                    }
+                    guard.disarmed = true;
+                    let rb_note = if rollback_errs.is_empty() {
+                        format!(
+                            "[ATOMIC ROLLBACK: reverted {rolled_count} written file(s) after error on {}]",
+                            failed_path.display()
+                        )
+                    } else {
+                        format!(
+                            "[ATOMIC ROLLBACK PARTIAL: unresolved=[{}]; details: {}]",
+                            unresolved_paths.join(", "),
+                            rollback_errs.join("; ")
+                        )
+                    };
+                    let committed_lbl = if unresolved_paths.is_empty() {
+                        "0 committed".to_string()
+                    } else {
+                        format!("{} unresolved file(s) remain modified", unresolved_paths.len())
+                    };
+                    return format!(
+                        "multi_edit summary: {committed_lbl} (error on {}: {err_msg})\n{rb_note}",
+                        failed_path.display()
+                    );
+                }
+
+                guard.disarmed = true;
+                for p in &staged_order {
+                    let sf = staged.get(p).unwrap();
+                    state.record_edit_prior_bytes(p, sf.orig.as_bytes().to_vec());
+                    state.record_file_baseline(p);
+                    state.record_file_mutated();
+                    state.update_file_slots(p, &sf.cur);
+                }
+                let mut post_diags: HashMap<PathBuf, String> = HashMap::new();
+                for p in &staged_order {
+                    let sf = staged.get(p).unwrap();
+                    let post_diag = fast_syntax_check(p, &sf.cur).await;
+                    let diag_note = match (&sf.pre_diag, post_diag) {
+                        (_, None) => String::new(),
+                        (Some(pre), Some(post)) if *pre == post => String::new(),
+                        (_, Some(post)) => format!(" [syntax warning: {post}]"),
+                    };
+                    post_diags.insert(p.clone(), diag_note);
+                }
+                for (n, raw, p, desc) in edit_outcomes {
+                    let note = post_diags.get(&p).map(String::as_str).unwrap_or("");
+                    ok_count += 1;
+                    results.push(format!("#{n} ({raw}): OK ({desc}){note}"));
+                }
+                format!(
+                    "multi_edit summary: {ok_count} succeeded, 0 failed\n{}",
+                    results.join("\n")
+                )
+            } else {
+                for (idx, item) in arr.iter().take(25).enumerate() {
+                    let raw = item
+                        .get("path")
+                        .or_else(|| item.get("file"))
+                        .or_else(|| item.get("file_path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let target = item
+                        .get("target")
+                        .or_else(|| item.get("old_str"))
+                        .or_else(|| item.get("old_text"))
+                        .or_else(|| item.get("search"))
+                        .or_else(|| item.get("find"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let replacement = item
+                        .get("replacement")
+                        .or_else(|| item.get("new_str"))
+                        .or_else(|| item.get("new_text"))
+                        .or_else(|| item.get("replace"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let replace_all = item.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+                    if raw.trim().is_empty() || target.is_empty() {
+                        fail_count += 1;
+                        results.push(format!("#{}: ERROR missing path or target/old_str", idx + 1));
+                        continue;
+                    }
+                    let path = match resolve_tool_path(raw, &cfg.cwd, &cfg.workspace_root, cfg.allow_root, true) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            fail_count += 1;
+                            results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
+                            continue;
+                        }
+                    };
+                    if let Err(stale_err) = state.check_file_baseline(&path) {
+                        fail_count += 1;
+                        results.push(format!("#{} ({raw}): ERROR {stale_err}", idx + 1));
+                        continue;
+                    }
+                    let existing = match tokio::fs::read_to_string(&path).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            fail_count += 1;
+                            results.push(format!("#{} ({raw}): ERROR reading: {e}", idx + 1));
+                            continue;
+                        }
+                    };
+                    let pre_diag = fast_syntax_check(&path, &existing).await;
+                    let matches = existing.matches(target).count();
+                    let updated_res: std::result::Result<(String, String), String> = if matches == 1 {
+                        Ok((existing.replacen(target, replacement, 1), "1 exact match".to_string()))
+                    } else if matches > 1 && replace_all {
+                        Ok((existing.replace(target, replacement), format!("{matches} occurrences")))
+                    } else if matches > 1 {
+                        Err(format!("ambiguous target ({matches} matches); pass replace_all=true or more context"))
+                    } else if let Some(fuzzy_out) = fuzzy_trimmed_line_replace(&existing, target, replacement) {
+                        Ok((fuzzy_out, "fuzzy trimmed-line match".to_string()))
+                    } else {
+                        let hint = find_nearest_lines_hint(&existing, target);
+                        Err(format!("target text not found{hint}"))
+                    };
+                    match updated_res {
+                        Ok((updated, desc)) => {
+                            state.record_edit_snapshot(&path);
+                            if let Err(e) = atomic_write_text(&path, &updated).await {
+                                fail_count += 1;
+                                results.push(format!("#{} ({raw}): ERROR write: {e}", idx + 1));
+                                continue;
+                            }
+                            state.record_file_baseline(&path);
+                            state.record_file_mutated();
+                            state.update_file_slots(&path, &updated);
+                            let post_diag = fast_syntax_check(&path, &updated).await;
+                            let diag_note = match (pre_diag, post_diag) {
+                                (_, None) => String::new(),
+                                (Some(pre), Some(post)) if pre == post => String::new(),
+                                (_, Some(post)) => format!(" [syntax warning: {post}]"),
+                            };
+                            ok_count += 1;
+                            results.push(format!("#{} ({raw}): OK ({desc}){diag_note}", idx + 1));
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            results.push(format!("#{} ({raw}): ERROR {e}", idx + 1));
+                        }
+                    }
+                }
+                format!(
+                    "multi_edit summary: {ok_count} succeeded, {fail_count} failed\n{}",
+                    results.join("\n")
+                )
             }
-            format!(
-                "multi_edit summary: {ok_count} succeeded, {fail_count} failed\n{}",
-                results.join("\n")
-            )
         }
 
         "read_file" => {
@@ -6864,8 +7159,340 @@ fn normalize_executable_code(text: &str) -> Vec<String> {
 fn is_checked_code_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "php" | "py" | "js" | "mjs" | "cjs" | "ts" | "rs" | "go" | "c" | "cpp" | "sh" | "bash" | "json"
+        "php"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sql"
+            | "rb"
+            | "java"
+            | "kt"
+            | "swift"
     )
+}
+
+fn split_outside_quotes(input: &str, op: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars: Vec<char> = input.chars().collect();
+    let op_chars: Vec<char> = op.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && i + op_chars.len() <= chars.len() {
+            let matches_op = (0..op_chars.len()).all(|k| chars[i + k] == op_chars[k]);
+            let is_double_pipe = op == "|" && i + 1 < chars.len() && chars[i + 1] == '|';
+            if matches_op && !is_double_pipe {
+                parts.push(std::mem::take(&mut cur));
+                i += op_chars.len();
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    parts.push(cur);
+    parts
+}
+
+fn is_verification_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut statements: Vec<String> = Vec::new();
+    for s1 in split_outside_quotes(trimmed, "\n") {
+        for s2 in split_outside_quotes(&s1, ";") {
+            let t = s2.trim();
+            if !t.is_empty() {
+                statements.push(t.to_string());
+            }
+        }
+    }
+    let Some(final_stmt) = statements.last() else {
+        return false;
+    };
+    if split_outside_quotes(final_stmt, "||").len() > 1 {
+        return false;
+    }
+    split_outside_quotes(final_stmt, "&&").iter().any(|and_elem| {
+        split_outside_quotes(and_elem, "|")
+            .into_iter()
+            .rev()
+            .find(|p| !p.trim().is_empty())
+            .is_some_and(|last_stage| segment_is_verification(&last_stage))
+    })
+}
+
+fn split_shell_tokens(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in seg.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn segment_is_verification(seg: &str) -> bool {
+    let raw_tokens = split_shell_tokens(seg);
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx].as_str();
+        if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') && !tok.starts_with('.') {
+            idx += 1;
+            continue;
+        }
+        match tok {
+            "env" => {
+                idx += 1;
+                while idx < raw_tokens.len() {
+                    let t = raw_tokens[idx].as_str();
+                    if t == "-u" || t == "--unset" {
+                        idx += 2;
+                    } else if t.starts_with('-') || t.contains('=') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < raw_tokens.len() && raw_tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                if idx < raw_tokens.len() {
+                    idx += 1;
+                }
+                continue;
+            }
+            "nice" => {
+                idx += 1;
+                if idx < raw_tokens.len() && raw_tokens[idx] == "-n" {
+                    idx += 2;
+                }
+                continue;
+            }
+            "xargs" => {
+                idx += 1;
+                while idx < raw_tokens.len() && raw_tokens[idx].starts_with('-') {
+                    let f = raw_tokens[idx].as_str();
+                    idx += 1;
+                    if matches!(f, "-n" | "-P" | "-I" | "-L") && idx < raw_tokens.len() {
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+            "time" | "command" | "nohup" | "exec" => {
+                idx += 1;
+                continue;
+            }
+            _ => break,
+        }
+    }
+    if idx >= raw_tokens.len() {
+        return false;
+    }
+    if raw_tokens[idx + 1..]
+        .iter()
+        .any(|t| matches!(t.as_str(), "--help" | "-h" | "--version" | "-V"))
+    {
+        return false;
+    }
+    let bin_raw = raw_tokens[idx].as_str();
+    let bin = bin_raw.rsplit('/').next().unwrap_or(bin_raw).to_ascii_lowercase();
+    let arg1 = raw_tokens.get(idx + 1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let arg2 = raw_tokens.get(idx + 2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+
+    if matches!(
+        bin.as_str(),
+        "pytest"
+            | "py.test"
+            | "mypy"
+            | "pyright"
+            | "ruff"
+            | "flake8"
+            | "pylint"
+            | "tsc"
+            | "eslint"
+            | "biome"
+            | "vitest"
+            | "jest"
+            | "mocha"
+            | "ava"
+            | "rustc"
+            | "rustfmt"
+            | "shellcheck"
+            | "phpunit"
+            | "phpstan"
+            | "psalm"
+            | "rspec"
+            | "rubocop"
+            | "ctest"
+            | "gcc"
+            | "g++"
+            | "clang"
+            | "clang++"
+            | "javac"
+            | "gitleaks"
+            | "hadolint"
+            | "yamllint"
+            | "jq"
+    ) {
+        return true;
+    }
+
+    if bin.starts_with("validate") || bin.starts_with("verify") || bin.starts_with("test_") || bin.ends_with("_test.sh") {
+        return true;
+    }
+
+    match bin.as_str() {
+        "cargo" => matches!(
+            arg1.as_str(),
+            "test" | "check" | "clippy" | "build" | "nextest" | "doc" | "audit" | "fmt" | "run"
+        ),
+        "go" => matches!(arg1.as_str(), "test" | "vet" | "build" | "run"),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if matches!(arg1.as_str(), "test" | "t" | "build" | "lint" | "check" | "typecheck") {
+                true
+            } else if arg1 == "run" {
+                arg2.contains("test")
+                    || arg2.contains("build")
+                    || arg2.contains("lint")
+                    || arg2.contains("check")
+                    || arg2.contains("type")
+                    || arg2.contains("verify")
+            } else {
+                false
+            }
+        }
+        "npx" => matches!(
+            arg1.as_str(),
+            "tsc" | "eslint" | "vitest" | "jest" | "mocha" | "biome" | "playwright" | "prettier"
+        ),
+        "deno" => matches!(arg1.as_str(), "test" | "check" | "lint" | "compile"),
+        "python" | "python3" | "py" => {
+            if arg1 == "-m" {
+                matches!(
+                    arg2.as_str(),
+                    "pytest" | "unittest" | "py_compile" | "compileall" | "mypy" | "ruff" | "flake8" | "doctest" | "json.tool"
+                )
+            } else {
+                let base = arg1.rsplit('/').next().unwrap_or(&arg1);
+                !arg1.starts_with('-')
+                    && (base.contains("test")
+                        || base.contains("verify")
+                        || base.contains("validate")
+                        || base.contains("check"))
+            }
+        }
+        "node" => {
+            matches!(arg1.as_str(), "--check" | "-c" | "--test")
+                || (!arg1.starts_with('-') && {
+                    let base = arg1.rsplit('/').next().unwrap_or(&arg1);
+                    base.contains("test") || base.contains("verify") || base.contains("validate")
+                })
+        }
+        "php" => {
+            arg1 == "-l"
+                || (!arg1.starts_with('-') && {
+                    let base = arg1.rsplit('/').next().unwrap_or(&arg1);
+                    base.contains("test") || base.contains("verify") || base.contains("validate")
+                })
+        }
+        "bash" | "sh" | "zsh" => {
+            arg1 == "-n" || arg1.contains("test") || arg1.contains("verify") || arg1.contains("validate")
+        }
+        "make" | "just" => {
+            arg1.is_empty()
+                || arg1.contains("test")
+                || arg1.contains("check")
+                || arg1.contains("build")
+                || arg1.contains("lint")
+                || arg1.contains("verify")
+        }
+        "cmake" => arg1 == "--build",
+        "mvn" | "gradle" | "gradlew" | "rake" => {
+            arg1.contains("test") || arg1.contains("check") || arg1.contains("build") || arg1.contains("verify")
+        }
+        "uv" | "poetry" | "pipenv" => arg1 == "run" && segment_is_verification(&raw_tokens[idx + 2..].join(" ")),
+        _ => false,
+    }
 }
 
 /// Inspect delivered code files inside `odir` before letting the agent finish:
@@ -7590,7 +8217,8 @@ fn build_wire_hud_suffix(
     expected_outbox: Option<&Path>,
 ) -> Option<String> {
     let slots = turn_state.open_slots_compact_label();
-    if step == 1 && !rt.active && !turn_state.is_dirty() && slots.is_empty() {
+    let (tasks_done, tasks_total) = turn_state.task_tracker().counts();
+    if step == 1 && !rt.active && !turn_state.is_dirty() && slots.is_empty() && tasks_total == 0 {
         return None;
     }
     let outbox_lbl = match expected_outbox {
@@ -7603,8 +8231,13 @@ fn build_wire_hud_suffix(
     } else {
         format!(" | open_slots={slots}")
     };
+    let task_seg = if tasks_total == 0 {
+        String::new()
+    } else {
+        format!(" | tasks={tasks_done}/{tasks_total}")
+    };
     Some(format!(
-        "\n\n[HUD | phase={} | step={}/{} | dirty={} | outbox={}{slot_seg}]",
+        "\n\n[HUD | phase={} | step={}/{} | dirty={} | outbox={}{task_seg}{slot_seg}]",
         rt.phase_label(),
         step,
         max_steps,
@@ -7647,24 +8280,30 @@ fn maybe_dirty_verify_nudge(
     rt_stage: &ThreeStageRuntime,
     expects_outbox_delivery: bool,
     turn_state: &TurnRuntimeState,
-    dirty_verify_nudged: &mut bool,
+    dirty_nudged_epoch: &mut usize,
+    dirty_nudge_count: &mut usize,
     step: usize,
     effective_max_steps: usize,
 ) -> Option<String> {
     let _ = (venice_mode, expects_outbox_delivery);
+    const MAX_DIRTY_VERIFY_NUDGES: usize = 2;
+    let epoch = turn_state.dirty_epoch();
     if !cfg.can_exec()
         || !rt_stage.in_final_stage()
-        || *dirty_verify_nudged
         || !turn_state.is_dirty()
+        || epoch == 0
+        || epoch == *dirty_nudged_epoch
+        || *dirty_nudge_count >= MAX_DIRTY_VERIFY_NUDGES
         || step >= effective_max_steps
         || !has_modified_code_file(turn_state)
     {
         return None;
     }
-    *dirty_verify_nudged = true;
+    *dirty_nudged_epoch = epoch;
+    *dirty_nudge_count += 1;
     Some(
         "VERIFICATION REQUIRED BEFORE FINISHING: Code file(s) were modified (`dirty=true`) without a passing verification command afterwards. \
-Run a real runtime/functional check (putting any scratch test script inside `cwd`, NOT inside `outbox/`) via `<agy_exec>` or `run_command`, fix any error found, and only then call `finish`."
+Run a real test/build/lint check (e.g., `verify_project`, `cargo test`, `pytest`, `npm test`, `tsc`, `bash -n`) via `run_command` or `<agy_exec>`, fix any error found, and only then call `finish`."
             .to_string(),
     )
 }
@@ -7780,7 +8419,8 @@ pub async fn run_openai_agent_turn(
     let mut step1_nudged = false;
     let mut outbox_nudges = 0usize;
     let mut quality_nudged = false;
-    let mut dirty_verify_nudged = false;
+    let mut dirty_nudged_epoch = 0usize;
+    let mut dirty_nudge_count = 0usize;
     let mut budget_outbox_nudged = false;
     let mut length_continuations = 0usize;
 
@@ -8293,7 +8933,8 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
                 &rt_stage,
                 expects_outbox_delivery,
                 &turn_state,
-                &mut dirty_verify_nudged,
+                &mut dirty_nudged_epoch,
+                &mut dirty_nudge_count,
                 step,
                 effective_max_steps,
             ) {
@@ -8518,7 +9159,8 @@ Immediately write the complete, verified file(s) directly inside `{}/` using `<a
                     &rt_stage,
                     expects_outbox_delivery,
                     &turn_state,
-                    &mut dirty_verify_nudged,
+                    &mut dirty_nudged_epoch,
+                    &mut dirty_nudge_count,
                     step,
                     effective_max_steps,
                 ) {
@@ -9929,7 +10571,7 @@ hello world
         let spec = build_prompt_tool_protocol_spec(&tools);
         assert!(spec.contains("view|create|str_replace|insert|undo_edit"), "missing file_editor enum");
         assert!(spec.contains("list|poll|wait|log|write|kill"), "missing process_manage enum");
-        assert!(spec.contains("status|diff|log|branch|checkpoint|restore"), "missing git_ops enum");
+        assert!(spec.contains("status|diff|log|branch|checkpoint|list_checkpoints|restore_checkpoint|restore"), "missing git_ops enum");
         assert!(spec.contains("edits:[{") && spec.contains("target") && spec.contains("replacement"), "missing multi_edit nested schema: {spec}");
         assert!(spec.contains("files:[string|{") && spec.contains("start_line?"), "missing batch_read nested schema");
         assert!(spec.contains("<agy_exec>") && spec.contains("OVERRIDES WEB-CHAT LIMITS"));
@@ -10364,5 +11006,83 @@ Put any file you want delivered to the user in: {}/",
         let custom_composed = compose_agent_system_prompt(custom, true);
         assert!(custom_composed.contains(AGENT_CORE_DISCIPLINE));
         assert_eq!(compose_agent_system_prompt(&custom_composed, true), custom_composed);
+    }
+
+    #[test]
+    fn wave6_verification_command_classifier_and_hud_tasks() {
+        assert!(!is_verification_command("ls -la"));
+        assert!(!is_verification_command("pwd"));
+        assert!(!is_verification_command("git status && git diff --stat"));
+        assert!(!is_verification_command("cat src/lib.rs | head -n 20"));
+        assert!(!is_verification_command("echo ok"));
+        assert!(!is_verification_command("rg TODO crates/"));
+        assert!(!is_verification_command("cargo test; echo done"));
+        assert!(!is_verification_command("true || cargo test"));
+        assert!(!is_verification_command("cargo test || true"));
+        assert!(!is_verification_command("cargo test | head -n 5"));
+        assert!(!is_verification_command("python3 -c 'print(1)'"));
+        assert!(!is_verification_command("node -e 'console.log(1)'"));
+
+        assert!(is_verification_command("cargo test -p agy-ext"));
+        assert!(is_verification_command("cd /app && RUSTFLAGS='-D warnings' cargo check"));
+        assert!(is_verification_command("pytest -q tests/"));
+        assert!(is_verification_command("python3 -m py_compile app.py"));
+        assert!(is_verification_command("npm run typecheck"));
+        assert!(is_verification_command("find . -name '*.php' -print0 | xargs -0 -r -n1 php -l"));
+        assert!(is_verification_command("bash -n scripts/deploy.sh"));
+        assert!(is_verification_command("go test ./..."));
+
+        let state = TurnRuntimeState::new();
+        let rt = ThreeStageRuntime::default();
+        assert!(build_wire_hud_suffix(&rt, 1, 10, &state, None).is_none());
+        state.task_tracker().handle_command(&json!({
+            "command": "plan",
+            "task_list": [
+                { "id": "T1", "title": "Fix bug", "status": "done" },
+                { "id": "T2", "title": "Add test", "status": "in_progress" }
+            ]
+        }));
+        let hud = build_wire_hud_suffix(&rt, 1, 10, &state, None).expect("HUD with tasks");
+        assert!(hud.contains("tasks=1/2"), "got: {hud}");
+    }
+
+    #[tokio::test]
+    async fn wave6_multi_edit_atomic_rollback_reverts_on_partial_failure() {
+        let dir = TempDir::new().unwrap();
+        let f1 = dir.path().join("a.rs");
+        let f2 = dir.path().join("b.rs");
+        std::fs::write(&f1, "fn alpha() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&f2, "fn beta() -> i32 { 2 }\n").unwrap();
+
+        let cfg = test_cfg(&dir, true, true);
+        let state = Arc::new(TurnRuntimeState::new());
+        let ok_out = execute_agent_tool_with_state(
+            "multi_edit",
+            &json!({ "edits": [{ "path": "a.rs", "target": "1", "replacement": "10" }] }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(ok_out.contains("1 succeeded, 0 failed"), "got: {ok_out}");
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 10 }\n");
+
+        let out = execute_agent_tool_with_state(
+            "multi_edit",
+            &json!({
+                "edits": [
+                    { "path": "a.rs", "target": "10", "replacement": "100" },
+                    { "path": "b.rs", "target": "NONEXISTENT_TOKEN", "replacement": "200" }
+                ]
+            }),
+            &cfg,
+            &state,
+        )
+        .await;
+        assert!(out.contains("ATOMIC ROLLBACK"), "got: {out}");
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 10 }\n");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "fn beta() -> i32 { 2 }\n");
+        let undo_out = state.undo_edit(&f1).unwrap();
+        assert!(undo_out.contains("Undid last edit"), "got: {undo_out}");
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 1 }\n");
     }
 }
