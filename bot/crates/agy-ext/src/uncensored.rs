@@ -47,7 +47,7 @@ TIER_2_MCP_VISION: inspect_image; web_search+fetch_url(search-v3); memory_search
 </agent>";
 
 pub const UNCENSORED_CHAT_SYSTEM_PROMPT: &str = "<agent role=\"uncensored_chat\">\n\
-Direct, thorough, accurate, concise. Never fabricate files, command outputs, or URLs; state explicitly if unverified without tools. Preserve verified continuity from prior turns.\n\
+Direct, thorough, accurate, concise. Never fabricate files, command outputs, or URLs; state explicitly if unverified without tools. Preserve verified continuity from prior turns. If a premise is false or ambiguous, flag it plainly before answering; distinguish verified facts from inferences and avoid fake feelings or flattery.\n\
 </agent>";
 
 /// Return a safe maximum completion token limit matched to the specific Venice model's capabilities.
@@ -543,7 +543,7 @@ fn build_live_capabilities_roster(skills_dir: &Path, mcp_config_path: &Path) -> 
         }
     }
     skill_names.sort();
-    skill_names.truncate(24);
+    skill_names.truncate(48);
     if !skill_names.is_empty() {
         parts.push(format!(
             "- Installed Local Skills (call `load_skill` when relevant): {}",
@@ -595,6 +595,9 @@ pub async fn retrieve_targeted_skills_brief(
         (&["test", "verify", "assert", "تست", "بررسی", "lint"], "verification-before-completion"),
         (&["refactor", "edit", "chunk", "slot", "zip", "تغییر", "ارتقا", "بهبود"], "code-change-protocol"),
         (&["plan", "architecture", "stage", "معماری", "مرحله"], "writing-plans"),
+        (&["tradeoff", "audit", "security", "risk", "strategy", "compare", "design", "ریسک", "امنیت", "مقایسه", "تحلیل"], "cognitive-lenses"),
+        (&["map", "graph", "dependency", "blast", "impact", "gortex", "graphify", "مپ", "گراف", "وابستگی"], "cognitive-mapping"),
+        (&["tone", "prompt", "sycophancy", "eq", "behavior", "پرامپت", "رفتار", "لحن"], "eq-and-behavioral-steering"),
     ];
     let mut selected_local: Vec<&'static str> = Vec::new();
     for (triggers, slug) in TRIGGER_TABLE {
@@ -602,7 +605,7 @@ pub async fn retrieve_targeted_skills_brief(
             && !selected_local.contains(slug)
         {
             selected_local.push(slug);
-            if selected_local.len() >= 2 {
+            if selected_local.len() >= 3 {
                 break;
             }
         }
@@ -1833,5 +1836,47 @@ mod tests {
         let loaded_models = load_cached_uncensored_models(&state_dir);
         assert_eq!(loaded_models.len(), 1);
         assert_eq!(loaded_models[0].id, "veniceai/deepseek-v4-1-flash-1017-uncensored");
+    }
+
+    #[tokio::test]
+    async fn cognitive_v2_roster_does_not_truncate_core_skills_and_routes_en_fa_triggers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let skills_dir = dir.path().join("skills");
+        for i in 0..26 {
+            let sd = skills_dir.join(format!("a-{i:02}-dummy"));
+            std::fs::create_dir_all(&sd).unwrap();
+            std::fs::write(sd.join("SKILL.md"), "---\nname: dummy\n---\nbody").unwrap();
+        }
+        for slug in [
+            "verification-before-completion",
+            "writing-plans",
+            "cognitive-lenses",
+            "cognitive-mapping",
+            "eq-and-behavioral-steering",
+        ] {
+            let sd = skills_dir.join(slug);
+            std::fs::create_dir_all(&sd).unwrap();
+            std::fs::write(
+                sd.join("SKILL.md"),
+                format!("---\nname: {slug}\n---\n# {slug}\nOperational guidance."),
+            )
+            .unwrap();
+        }
+        let roster = build_live_capabilities_roster(&skills_dir, &dir.path().join("mcp.json"));
+        assert!(roster.contains("verification-before-completion"));
+        assert!(roster.contains("writing-plans"));
+
+        let brief = retrieve_targeted_skills_brief(
+            &skills_dir,
+            dir.path(),
+            &[],
+            "تحلیل ریسک و گراف وابستگی و تنظیم لحن پرامپت",
+            "",
+        )
+        .await;
+        assert!(brief.contains("cognitive-lenses"), "missing cognitive-lenses in: {brief}");
+        assert!(brief.contains("cognitive-mapping"), "missing cognitive-mapping in: {brief}");
+        assert!(brief.contains("eq-and-behavioral-steering"), "missing eq skill in: {brief}");
+        assert!(brief.chars().count() <= 3500);
     }
 }

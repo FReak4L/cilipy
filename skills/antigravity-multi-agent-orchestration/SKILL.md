@@ -19,20 +19,27 @@ Do **not** split: small tasks, tightly coupled edits behind one interface, one-f
 or when the plan itself is still unclear (frame and plan first). Swarm is preview and quota-heavy:
 use it only when parallelism clearly pays off; otherwise a single agent or a couple of subagents.
 
+### Team Sizing & Preset Matrix
+| Complexity | Size | Preset Composition | Tool Isolation |
+|---|---|---|---|
+| Simple | 1–2 | 1 implementer + 1 verifier | `readonly:true` for reviewers/researchers |
+| Moderate | 2–3 | 2–3 disjoint domain reviewers (or 2 writers + 1 verifier) | Disjoint `owns` globs; auto-worktree on overlap |
+| Complex | 3–4 | 3 specialized analysts/writers + 1 verifier | Compact Q+context briefs only (anti-anchoring) |
+| Very Complex | 4–5 | Max 4 writers + 1 dedicated verifier/integrator | Disk-backed `.parallel/<run>/board.md` state |
+
 ## 2. Parallel vs sequential
 - **Parallel:** read-only research/review/debug angles; implementation with disjoint file ownership
   or isolated workspaces (swarm `branch` workspace / git worktrees).
 - **Sequential:** dependent steps (schema → API → UI), shared interfaces, migrations, anything on
   shared infra (DB, firewall, services) — one writer at a time.
-- Mixed pipeline (typical): plan → parallel coders → parallel verifiers → integrator → final review.
+- Mixed pipeline (typical): Map #1+#6 S-DAG → parallel coders → parallel verifiers (tests + security + perf) → integrator → final review.
 
 ## 3. Loop
-1. Frame (`problem-framing`), plan (`writing-plans` / `task-coordination-strategies`).
+1. Frame (`problem-framing`), build **Map #1 (Code/Deps)** + **Map #6 (S-DAG)** via `cognitive-mapping` (`gortex`/`graphify`) before emitting `PLAN.json` so `owns` globs are graph-verified disjoint and `depends_on` forms an acyclic DAG.
 2. Choose roles (`agent-team-roles`), size the team lean (+1 verifier per 2–4 writers).
-3. Brief each worker (`agent-brief-template`) — self-contained, ownership, done-checks, evidence.
-4. Run: swarm (`swarm` add/post_message/read_board/swarm_wait) or subagents; coordinator does not do
-   the technical work, it watches, unblocks, reassigns.
-5. Merge + cross-verify (`multi-agent-result-merging`); share state per `multi-agent-shared-state`.
+3. Brief each worker (`agent-brief-template`) — self-contained, ownership, done-checks, evidence (give reviewers compact Q+facts only — anti-anchoring).
+4. Run: subagents or parallel runner with disk-backed phase state (`.parallel/<run>/board.md` + `agents/<k>/result.md` — never rely on chat memory).
+5. Merge + cross-verify (`multi-agent-result-merging`): preserve **Strongest Dissent** rather than smoothing conflicts away; run parallel verification fan-out on risky merges; share durable findings via `multi-agent-shared-state`.
 6. Final `self-critique` and `verification-before-completion`, then report.
 
 Related skills: dispatching-parallel-agents, subagent-driven-development, parallel-debugging,
