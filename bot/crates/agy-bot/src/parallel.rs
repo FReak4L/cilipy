@@ -576,7 +576,7 @@ pub fn merge_prompt(run_id: &str, dir: &std::path::Path, plan: &Plan, mothers: &
     }
     format!(
         "[parallel-merge run={run_id}] The parallel agents finished. Full outputs: {}/agents/<k>/result.md, board: {}/board.md.\n\
-         Merge their work into ONE final answer for the user: verify consistency, resolve conflicts, run checks if code changed, and do any subtask that is not done yourself if feasible. Mention briefly what each agent did.\n\
+         Merge their work into ONE final answer for the user: verify consistency, resolve conflicts by direct disk/test check, surface any unresolved disagreement or strongest dissent rather than smoothing it over, run checks if code changed, and do any subtask that is not done yourself if feasible. Mention briefly what each agent did.\n\
          Merge instructions from the plan: {}\n\
          Then refresh the handoff note and the ai-memory `handoff tg-<uid>` entry (mention par-{run_id}).\n\
          ## Agent results{body}\n---\nOriginal request:\n{}",

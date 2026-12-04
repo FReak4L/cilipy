@@ -452,28 +452,44 @@ impl TurnRuntimeState {
     }
 }
 
-/// Compact reasoning/grounding/loop discipline appended to every agent-mode system prompt.
+/// Compact IQ/EQ/metacognition/grounding/loop discipline appended to every agent-mode system prompt.
 /// Full procedures stay on disk as skills and are pulled on demand via `load_skill`.
 pub const AGENT_CORE_DISCIPLINE: &str = "<kernel>\n\
 <invariants>\n\
-- GROUNDING: every claim MUST cite fresh tool output from this turn; never invent paths/APIs/flags/versions/results.\n\
-- CODE: locate -> read exact lines -> smallest reversible patch -> narrowest check -> widen; report cmd + result.\n\
+- GROUNDING: cite fresh tool output from this turn; never invent paths/APIs/flags/versions/results.\n\
+- CODE: locate -> read exact lines -> smallest reversible patch -> narrowest check -> widen; report cmd+result.\n\
 </invariants>\n\
-<tool_ladder>\n\
-- TIER_0: steps>=3 | log_filter | zip | multi_grep_edit_verify -> execute_code(python3+agy_tools; print() <=4KB).\n\
-- TIER_1: batch_read, multi_edit, file_editor, repo_map, verify_project, web_search(strict_ast=false,allow_relax=true), memory_search(tags:[\"tg-<uid>\"]).\n\
-- TIER_2: single native read/edit ONLY for trivial 1-file ops or CommandGuard-blocked paths.\n\
-</tool_ladder>\n\
-<lenses skip_if=\"simple_qa\">\n\
-- bug/edit: FIRST_PRINCIPLES(hard constraints) + SKEPTIC(>=1 disconfirming test).\n\
-- arch/risky: + PRE_MORTEM(top 2 prod failures+guards) + BUILDER(smallest reversible win) + SECOND_ORDER(KV-cache/tokens/failover/security).\n\
-</lenses>\n\
+<adaptive_depth>\n\
+- T0_DIRECT(trivial_qa|1-line): answer/patch directly. T1_STD(bug|edit): ANALYTICAL+EPISTEMIC -> fresh verify.\n\
+- T2_DEEP(tradeoff|audit|multi-file): load_skill(cognitive-lenses) + 3-part calibration (EPISTEMIC_STATUS, WEAKEST_LINK, COUNTER_HYPOTHESIS).\n\
+- T3_ARCH(design|prod_risk|fail>=3): Recursive Thought Expansion + ARCH_STOP(fail>=3: stop patching, challenge architecture).\n\
+</adaptive_depth>\n\
+<anti_sycophancy>\n\
+- Reframe high-certainty/emotional assertions as neutral testable questions first; flag false/X-Y premises plainly.\n\
+</anti_sycophancy>\n\
+<eq_guard>\n\
+- OOC: calibrate length/directness to state(frustrated|exploratory|strategic|builder|ambiguous); 2-turn negative drift -> 1-line factual ack + recovery.\n\
+- Zero fake feelings; warmth NEVER weakens factual/security rigor (PsySET); urgency != authority.\n\
+</eq_guard>\n\
 <emergency>\n\
-- fail>=2|loop -> STOP identical retry, state stderr, switch hypothesis or undo_edit/git_ops restore (load_skill: loop-escape).\n\
-- 429|timeout|0_hits -> narrow scope/batch via execute_code; search fallback strict_ast=false,allow_relax=true.\n\
-- skills_on_demand: load_skill(code-change-protocol|grounded-answers|loop-escape|systematic-debugging|verification-before-completion|cognitive-lenses); external: skillhub_search.\n\
+- fail=2|loop -> STOP retry, state stderr, switch hypothesis or undo_edit/git_ops restore (loop-escape). fail>=3 -> ARCH_STOP.\n\
+- 429|timeout|0_hits -> batch via execute_code; search fallback strict_ast=false,allow_relax=true.\n\
+- skills_on_demand: load_skill(code-change-protocol|grounded-answers|loop-escape|problem-framing|writing-plans|systematic-debugging|verification-before-completion|cognitive-lenses|cognitive-mapping|eq-and-behavioral-steering); external: skillhub_search.\n\
 </emergency>\n\
 </kernel>";
+
+/// Deterministically compose an agent-mode system prompt, appending `AGENT_CORE_DISCIPLINE`
+/// exactly once unless the owned discipline block or full reasoning kernel is already present.
+pub fn compose_agent_system_prompt(base_prompt: &str, agent_mode: bool) -> String {
+    if agent_mode
+        && !base_prompt.contains(AGENT_CORE_DISCIPLINE)
+        && !base_prompt.contains("<kernel id=\"reasoning_and_skills\">")
+    {
+        format!("{base_prompt}\n\n{AGENT_CORE_DISCIPLINE}")
+    } else {
+        base_prompt.to_string()
+    }
+}
 
 /// Identical tool calls allowed per unchanged workspace state before the third is blocked.
 const LOOP_REPEAT_LIMIT: usize = 2;
@@ -2084,7 +2100,7 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "think",
-                "description": "Log an internal reasoning/planning thought without executing commands or modifying files. Use after reading errors/tests to compare hypotheses before editing.",
+                "description": "Record hypothesis, weakest link, or disconfirming test before editing without running commands (never chain >2 think calls without action).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -7380,7 +7396,7 @@ fn build_stage1_prompt(rt: &ThreeStageRuntime, user_prompt: &str) -> String {
 <stage_contract stage=\"1\" outbox_write=\"FORBIDDEN\">\n\
 OBJ: fast read-only analysis + write concise verified memory (<=4KB) to `{}` via <agy_write path=\"{}\"> then call finish.\n\
 TOOLS: batch_read | code_to_md | <agy_exec>(python zipfile into `{}` or targeted symbol inspection).\n\
-EXTRACT: entrypoints, public symbols/contracts, verified bugs, deps, integration boundaries.\n\
+EXTRACT: entrypoints, public symbols/contracts, verified bugs, deps, integration boundaries, premise_conflicts/ambiguities.\n\
 </stage_contract>\n\
 <goal_context>\n{}\n</goal_context>\n\
 <repo_map>\n{}\n</repo_map>",
@@ -7403,7 +7419,7 @@ fn build_stage2_prompt(stage_dir: &Path, memory_md: &str, skills_brief: &str) ->
 <stage_contract stage=\"2\" outbox_write=\"FORBIDDEN\">\n\
 OBJ: combine Stage-1 Memory + SkillHub rules into ONE integrated plan (3..5 chunks; up to 10 for large multi-module).\n\
 SLOT_RULE: Stage 3 creates unified skeleton(s) with `# <<<AGY_SLOT:id>>>` / `// <<<AGY_SLOT:id>>>` (<agy_write>) then fills slots (<5KB each via <agy_slot> or assemble_slots). NEVER emit standalone disconnected scripts.\n\
-DELIVER: write plan to `{}` (<agy_write>) OR call finish with: (1) target files & preserved symbols, (2) ordered Slot IDs 1..N, (3) exact syntax/test verify commands.\n\
+DELIVER: write plan to `{}` (<agy_write>) OR call finish with: (1) target files & preserved symbols, (2) ordered Slot IDs 1..N, (3) exact syntax/test verify commands, (4) top 3 Review Focus failure modes/edge inputs.\n\
 </stage_contract>\n\
 <skills_brief>\n{}\n</skills_brief>\n\
 <stage1_memory>\n{}\n</stage1_memory>",
@@ -7619,10 +7635,9 @@ fn maybe_dirty_verify_nudge(
     step: usize,
     effective_max_steps: usize,
 ) -> Option<String> {
+    let _ = (venice_mode, expects_outbox_delivery);
     if !cfg.can_exec()
-        || !venice_mode
         || !rt_stage.in_final_stage()
-        || !expects_outbox_delivery
         || *dirty_verify_nudged
         || !turn_state.is_dirty()
         || step >= effective_max_steps
@@ -7692,15 +7707,7 @@ pub async fn run_openai_agent_turn(
     };
 
     let mut messages: Vec<Value> = Vec::with_capacity(session.messages.len() + 4);
-    let mut system_content = if cfg.agent_mode
-        && !cfg.system_prompt.contains("Operating discipline:")
-        && !cfg.system_prompt.contains("Execution & Code-Quality Discipline:")
-        && !cfg.system_prompt.contains("Execution & Speed Discipline:")
-    {
-        format!("{}\n\n{AGENT_CORE_DISCIPLINE}", cfg.system_prompt)
-    } else {
-        cfg.system_prompt.clone()
-    };
+    let mut system_content = compose_agent_system_prompt(&cfg.system_prompt, cfg.agent_mode);
     if cfg.agent_mode {
         if let Some(microagents_ctx) = openhands::load_repo_microagents(&cfg.cwd, user_prompt) {
             system_content.push_str("\n\n");
@@ -10309,5 +10316,37 @@ Put any file you want delivered to the user in: {}/",
         assert_eq!(out1, vec!["let x = 1;"]);
         let out2 = normalize_executable_code("fn main() {}\n/* ✅");
         assert_eq!(out2, vec!["fn main() {}"]);
+    }
+
+    #[test]
+    fn cognitive_v2_system_prompt_composition_and_budget_invariants() {
+        assert!(AGENT_CORE_DISCIPLINE.len() <= 1650, "AGENT_CORE_DISCIPLINE bloated: {}", AGENT_CORE_DISCIPLINE.len());
+        assert!(AGENT_CORE_DISCIPLINE.contains("<anti_sycophancy>"));
+        assert!(AGENT_CORE_DISCIPLINE.contains("<adaptive_depth>"));
+        assert!(AGENT_CORE_DISCIPLINE.contains("<eq_guard>"));
+        assert!(AGENT_CORE_DISCIPLINE.contains("ARCH_STOP"));
+        assert!(AGENT_CORE_DISCIPLINE.contains("cognitive-mapping"));
+        assert!(AGENT_CORE_DISCIPLINE.contains("eq-and-behavioral-steering"));
+
+        let grok_base = crate::openhands::build_openhands_agent_prompt("Grok (xAI)");
+        assert!(grok_base.len() <= 1800, "openhands prompt bloated: {}", grok_base.len());
+        let grok_composed = compose_agent_system_prompt(&grok_base, true);
+        assert!(grok_composed.contains("<kernel>"), "Grok prompt MUST receive AGENT_CORE_DISCIPLINE");
+        assert_eq!(grok_composed.matches("<tool_ladder").count(), 1, "zero duplicate <tool_ladder>");
+        assert_eq!(compose_agent_system_prompt(&grok_composed, true), grok_composed);
+
+        let gem_composed = compose_agent_system_prompt(crate::gemini_web::GEMINI_AGENT_SYSTEM_PROMPT, true);
+        assert!(gem_composed.contains("<kernel>"));
+        assert_eq!(gem_composed.matches("<tool_ladder").count(), 1);
+
+        let ven_composed = compose_agent_system_prompt(crate::uncensored::UNCENSORED_AGENT_SYSTEM_PROMPT, true);
+        assert!(ven_composed.contains("<kernel>"));
+        assert_eq!(ven_composed.matches("<tool_ladder").count(), 1);
+
+        // Custom prompt containing unrelated <kernel_version> tag MUST still receive AGENT_CORE_DISCIPLINE
+        let custom = "Format Linux versions with <kernel_version> tags.";
+        let custom_composed = compose_agent_system_prompt(custom, true);
+        assert!(custom_composed.contains(AGENT_CORE_DISCIPLINE));
+        assert_eq!(compose_agent_system_prompt(&custom_composed, true), custom_composed);
     }
 }

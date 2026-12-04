@@ -272,6 +272,20 @@ pub fn call_optimizer_tool(
                 sections.push("search");
                 sections.push("skillhub");
             }
+            if low.contains("architecture")
+                || low.contains("impact")
+                || low.contains("parallel")
+                || low.contains("graph")
+                || low.contains("map")
+                || low.contains("معماری")
+                || low.contains("گراف")
+                || low.contains("مپ")
+            {
+                intents.push("mapping");
+                skills.push("cognitive-mapping");
+                skills.push("cognitive-lenses");
+                sections.push("codeintel");
+            }
             if intents.is_empty() {
                 intents.push("general");
             }
@@ -288,7 +302,8 @@ pub fn call_optimizer_tool(
                 "estimated_tokens": estimate_tokens_fast(draft),
                 "recommended_skills": skills,
                 "recommended_sections": sections,
-                "missing_context_hints": missing
+                "missing_context_hints": missing,
+                "eq_cues": analyze_eq_cues(draft)
             }))
         }
         "opt_token_estimate" => {
@@ -352,4 +367,96 @@ pub fn call_optimizer_tool(
         }
         other => Err(format!("unknown optimizer tool: {other}")),
     }
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == word)
+}
+
+/// Zero-token lexical detector for EN/FA EQ state cues (frustration, urgency, high-certainty premise,
+/// exploration, strategic trade-off, or terse builder execution) — panic-free on arbitrary UTF-8.
+pub fn analyze_eq_cues(text: &str) -> Value {
+    let trimmed = text.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let mut cues: Vec<&'static str> = Vec::new();
+
+    let ascii_letters: usize = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let ascii_upper: usize = trimmed.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let shout_ratio = if ascii_letters >= 8 {
+        ascii_upper as f64 / ascii_letters as f64
+    } else {
+        0.0
+    };
+
+    let has_frustration = trimmed.contains("?!")
+        || trimmed.contains("!!")
+        || trimmed.contains("؟؟")
+        || shout_ratio >= 0.65
+        || low.contains("still broken")
+        || low.contains("already tried")
+        || low.contains("doesn't work")
+        || low.contains("not working")
+        || contains_ascii_word(&low, "again")
+        || trimmed.contains("باز هم")
+        || trimmed.contains("کار نمیکنه")
+        || trimmed.contains("کار نمی‌کنه")
+        || trimmed.contains("چرا باز")
+        || trimmed.contains("فوری");
+    if has_frustration {
+        cues.push("frustration_or_urgency");
+    }
+
+    let has_high_certainty = low.contains("obviously")
+        || low.contains("100% sure")
+        || low.contains("definitely")
+        || low.contains("i'm convinced")
+        || low.contains(", right?")
+        || trimmed.contains("مطمئنم")
+        || trimmed.contains("قطعا")
+        || trimmed.contains("قطعاً")
+        || trimmed.contains("تایید کن");
+    if has_high_certainty {
+        cues.push("high_certainty_premise_reframe");
+    }
+
+    let has_strategic = low.contains("should we")
+        || low.contains("tradeoff")
+        || low.contains("trade-off")
+        || low.contains(" vs ")
+        || low.contains("migrate")
+        || trimmed.contains("کدوم معماری")
+        || trimmed.contains("مقایسه");
+    if has_strategic {
+        cues.push("strategic_decision");
+    }
+
+    let has_exploratory = low.starts_with("how ")
+        || low.starts_with("why ")
+        || low.contains("explain")
+        || trimmed.contains("چه گزینه‌هایی")
+        || trimmed.contains("چطور کار");
+    if has_exploratory {
+        cues.push("exploratory");
+    }
+
+    let inferred_state = if has_frustration {
+        "frustrated_or_urgent"
+    } else if has_strategic {
+        "strategic_decision"
+    } else if has_exploratory {
+        "exploratory_curious"
+    } else if trimmed.chars().count() < 40 && !trimmed.is_empty() {
+        "builder_execution"
+    } else {
+        "neutral_or_ambiguous"
+    };
+
+    json!({
+        "inferred_state": inferred_state,
+        "cues": cues,
+        "require_question_reframing": has_high_certainty,
+        "psyset_safety_lock": true
+    })
 }
