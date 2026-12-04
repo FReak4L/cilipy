@@ -1036,17 +1036,17 @@ async fn execute_catalog_tool(
                     }
                 }
             }
-            if matches!(spec.name.as_str(), "oh_delegate_agent" | "oh_dev_loop") {
-                rt.policy.consume_daily_ai_budget(principal)?;
-            }
         }
     }
 
-    // Enforce bounded AI concurrency slot for delegated OpenHands AI calls (both sync & async)
+    // For delegated OpenHands AI calls, acquire the concurrency permit BEFORE consuming
+    // daily AI quota (covers both Allow and HITL-approved paths; if quota fails, permit drops).
     let delegated_ai_permit = if matches!(spec.name.as_str(), "oh_delegate_agent" | "oh_dev_loop") {
-        Some(rt.policy.try_acquire_ai_slot().ok_or_else(|| {
+        let permit = rt.policy.try_acquire_ai_slot().ok_or_else(|| {
             "AI concurrency limit reached (max_mcp_ai_concurrency); retry shortly".to_string()
-        })?)
+        })?;
+        rt.policy.consume_daily_ai_budget(principal)?;
+        Some(permit)
     } else {
         None
     };

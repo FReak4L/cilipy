@@ -214,7 +214,22 @@ impl PolicyEngine {
             }
         }
 
-        if risk == ToolRisk::AiModelRun || is_delegated_ai_exec {
+        // Delegated AI tools defer quota consumption until after HITL approval AND
+        // concurrency-permit acquisition in `protocol.rs`, so a saturated AI pool never
+        // burns daily quota. Still fail fast here if the cap is already exhausted.
+        if is_delegated_ai_exec {
+            let cap = principal
+                .daily_ai_cap
+                .unwrap_or(cfg.limits.default_daily_ai_cap);
+            if cap > 0 && !self.peek_daily_ai_budget(&principal.principal_id, cap) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "Daily AI execution cap ({cap}) reached for key '{}'",
+                        principal.label
+                    ),
+                };
+            }
+        } else if risk == ToolRisk::AiModelRun {
             let cap = principal
                 .daily_ai_cap
                 .unwrap_or(cfg.limits.default_daily_ai_cap);

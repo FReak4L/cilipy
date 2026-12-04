@@ -750,10 +750,21 @@ async fn dispatch_tool_call(
                 for key in ["attach_paths", "attachments", "files", "context_paths"] {
                     if let Some(arr) = targs.get(key).and_then(Value::as_array) {
                         let mut canon_items = Vec::with_capacity(arr.len());
-                        for item in arr.iter().filter_map(Value::as_str) {
+                        for item in arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             match ctx.resolve_scoped_path_from(&cwd, Some(item), false) {
                                 Ok(canon) => {
-                                    canon_items.push(Value::String(canon.to_string_lossy().into_owned()));
+                                    let Some(canon_str) = canon.to_str() else {
+                                        return err_text(
+                                            id,
+                                            format!("Error: attachment path is not valid UTF-8: {item}"),
+                                        );
+                                    };
+                                    canon_items.push(Value::String(canon_str.to_string()));
                                 }
                                 Err(e) => return err_text(id, e),
                             }

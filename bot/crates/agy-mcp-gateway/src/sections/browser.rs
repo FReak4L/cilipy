@@ -411,6 +411,18 @@ fn principal_browser_prefix(principal: &AuthenticatedPrincipal) -> String {
     format!("p{}", hex::encode(&hash[..6]))
 }
 
+fn pinned_session_hosts() -> &'static dashmap::DashMap<String, (String, Option<IpAddr>)> {
+    static MAP: std::sync::OnceLock<dashmap::DashMap<String, (String, Option<IpAddr>)>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(dashmap::DashMap::new)
+}
+
+fn non_owner_ephemeral_profile_dir(state_dir: &Path, session: &str) -> PathBuf {
+    state_dir
+        .join("browser_profiles")
+        .join(format!("{session}-ephemeral"))
+}
+
 fn scoped_browser_ident(
     principal: &AuthenticatedPrincipal,
     raw: &str,
@@ -818,18 +830,27 @@ pub async fn call_browser_tool(
                 .ok_or_else(|| "url is required".to_string())?;
             let (safe_url, host, pinned_ip) =
                 validate_browser_url_resolved(raw_url, principal.is_owner).await?;
-            // For non-owners, close any existing session before reopening so Chrome always
-            // restarts with the freshly validated `--host-resolver-rules` pin.
+            // For non-owners, only restart an existing session when the pinned `(host, ip)`
+            // changes (so same-host navigation keeps full in-memory + cookie state). When no
+            // explicit profile is passed, bind a session-scoped ephemeral profile directory so
+            // cookies/storage also survive cross-host pin restarts until `action="close"`.
+            let pin_key = (host.clone(), pinned_ip);
             if !principal.is_owner {
-                let _ = run_cmd_bounded(
-                    &agent_browser_bin(),
-                    &["--session".into(), session.clone(), "close".into()],
-                    &envs,
-                    10,
-                )
-                .await;
+                let needs_restart = match pinned_session_hosts().get(&session) {
+                    Some(prev) => *prev != pin_key,
+                    None => true,
+                };
+                if needs_restart {
+                    let _ = run_cmd_bounded(
+                        &agent_browser_bin(),
+                        &["--session".into(), session.clone(), "close".into()],
+                        &envs,
+                        10,
+                    )
+                    .await;
+                }
             }
-            let mut cmd_args = vec!["--session".to_string(), session];
+            let mut cmd_args = vec!["--session".to_string(), session.clone()];
             if host.parse::<IpAddr>().is_err() {
                 if let Some(ip) = pinned_ip {
                     cmd_args.push("--args".to_string());
@@ -842,10 +863,18 @@ pub async fn call_browser_tool(
                 let _ = std::fs::create_dir_all(&p_dir);
                 cmd_args.push("--profile".to_string());
                 cmd_args.push(p_dir.to_string_lossy().into_owned());
+            } else if !principal.is_owner {
+                let ephem_dir = non_owner_ephemeral_profile_dir(state_dir, &session);
+                let _ = std::fs::create_dir_all(&ephem_dir);
+                cmd_args.push("--profile".to_string());
+                cmd_args.push(ephem_dir.to_string_lossy().into_owned());
             }
             cmd_args.push("open".to_string());
             cmd_args.push(safe_url);
             let out = run_cmd_bounded(&agent_browser_bin(), &cmd_args, &envs, 45).await?;
+            if !principal.is_owner {
+                pinned_session_hosts().insert(session, pin_key);
+            }
             Ok(json!({"text": String::from_utf8_lossy(&out).trim()}))
         }
         "browser_snapshot" => {
@@ -1052,11 +1081,17 @@ pub async fn call_browser_tool(
                 "close" => {
                     let out = run_cmd_bounded(
                         &agent_browser_bin(),
-                        &["--session".into(), session, "close".into()],
+                        &["--session".into(), session.clone(), "close".into()],
                         &envs,
                         15,
                     )
                     .await?;
+                    if !principal.is_owner {
+                        pinned_session_hosts().remove(&session);
+                        let _ = std::fs::remove_dir_all(non_owner_ephemeral_profile_dir(
+                            state_dir, &session,
+                        ));
+                    }
                     Ok(json!({"closed": true, "output": String::from_utf8_lossy(&out).trim()}))
                 }
                 "close_all" => {
@@ -1072,6 +1107,7 @@ pub async fn call_browser_tool(
                         15,
                     )
                     .await?;
+                    pinned_session_hosts().clear();
                     Ok(json!({"closed_all": true, "output": String::from_utf8_lossy(&out).trim()}))
                 }
                 "list_profiles" => {
@@ -1086,6 +1122,9 @@ pub async fn call_browser_tool(
                         for ent in rd.flatten() {
                             if ent.path().is_dir() {
                                 let name = ent.file_name().to_string_lossy().into_owned();
+                                if name.ends_with("-ephemeral") {
+                                    continue;
+                                }
                                 if let Some(ref pfx) = non_owner_prefix {
                                     if let Some(stripped) = name.strip_prefix(pfx) {
                                         profs.push(stripped.to_string());
