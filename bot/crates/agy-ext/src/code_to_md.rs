@@ -330,13 +330,45 @@ PLACEHOLDERS = (
     '// existing code unchanged', '/* ... rest', '# ... rest of', '# ... unchanged', '// todo: implement'
 )
 
-def safe_extract_rec(zpath, dest, depth):
+MAX_ZIP_FILES = 1000
+MAX_ZIP_FILE_BYTES = 10 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+
+def safe_extract_rec(zpath, dest, depth, counters):
     real_dest = os.path.realpath(dest)
     with zipfile.ZipFile(zpath, 'r') as zf:
-        bad = zf.testzip()
-        if bad is not None:
-            raise RuntimeError(f"CRC corrupt entry in {os.path.basename(zpath)}: {bad}")
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if counters['files'] + len(infos) > MAX_ZIP_FILES:
+            raise RuntimeError(f"Zip bomb limit exceeded: >{MAX_ZIP_FILES} entries")
+        counters['files'] += len(infos)
+        declared_total = 0
+        for info in infos:
+            if info.is_dir():
+                if info.file_size != 0:
+                    raise RuntimeError(f"Zip bomb limit exceeded: directory entry {info.filename} has nonzero size {info.file_size}")
+                continue
+            if info.file_size > MAX_ZIP_FILE_BYTES:
+                raise RuntimeError(f"Zip bomb limit exceeded: entry {info.filename} > {MAX_ZIP_FILE_BYTES} bytes")
+            declared_total += info.file_size
+            if counters['bytes'] + declared_total > MAX_ZIP_TOTAL_BYTES:
+                raise RuntimeError(f"Zip bomb limit exceeded: declared size > {MAX_ZIP_TOTAL_BYTES} bytes")
+        # Bounded per-ZipInfo CRC pass (avoids zf.testzip() name lookup re-reading duplicate names)
+        crc_bytes = 0
+        for info in infos:
+            try:
+                entry_read = 0
+                with zf.open(info, 'r') as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        entry_read += len(chunk)
+                        crc_bytes += len(chunk)
+                        if (info.is_dir() and entry_read > 0) or entry_read > MAX_ZIP_FILE_BYTES or counters['bytes'] + crc_bytes > MAX_ZIP_TOTAL_BYTES:
+                            raise RuntimeError(f"Zip bomb limit exceeded during CRC validation: {info.filename}")
+            except zipfile.BadZipFile:
+                raise RuntimeError(f"CRC corrupt entry in {os.path.basename(zpath)}: {info.filename}")
+        for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
             if mode == stat.S_IFLNK:
                 continue
@@ -346,17 +378,28 @@ def safe_extract_rec(zpath, dest, depth):
             if info.is_dir():
                 os.makedirs(target, exist_ok=True)
             else:
+                if info.file_size > MAX_ZIP_FILE_BYTES:
+                    raise RuntimeError(f"Zip bomb limit exceeded: entry {info.filename} > {MAX_ZIP_FILE_BYTES} bytes")
                 os.makedirs(os.path.dirname(target), exist_ok=True)
+                written = 0
                 with zf.open(info, 'r') as src, open(target, 'wb') as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        counters['bytes'] += len(chunk)
+                        if written > MAX_ZIP_FILE_BYTES or counters['bytes'] > MAX_ZIP_TOTAL_BYTES:
+                            raise RuntimeError("Zip bomb limit exceeded while extracting archive")
+                        dst.write(chunk)
                 if target.lower().endswith('.zip') and depth < 2 and os.path.getsize(target) > 0:
                     nested_dir = target + '.__unpacked'
                     os.makedirs(nested_dir, exist_ok=True)
-                    safe_extract_rec(target, nested_dir, depth + 1)
+                    safe_extract_rec(target, nested_dir, depth + 1, counters)
 
 try:
     with tempfile.TemporaryDirectory() as td:
-        safe_extract_rec(zip_path, td, 1)
+        safe_extract_rec(zip_path, td, 1, {'files': 0, 'bytes': 0})
         files = []
         for r, dirs, fns in os.walk(td):
             dirs[:] = [d for d in dirs if d not in {'.git', 'node_modules', '__pycache__', '.venv'}]
@@ -449,9 +492,18 @@ async fn extract_zip_safely(zip_path: &Path) -> Result<TempDir, String> {
     let py_script = r#"
 import os, sys, zipfile, stat
 
+MAX_ZIP_FILES = 1000
+MAX_ZIP_FILE_BYTES = 10 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+file_count = 0
+total_bytes = 0
+
 zip_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
 with zipfile.ZipFile(zip_path, 'r') as zf:
-    for info in zf.infolist():
+    infos = zf.infolist()
+    if len(infos) > MAX_ZIP_FILES:
+        raise RuntimeError(f"Zip bomb blocked: >{MAX_ZIP_FILES} entries")
+    for info in infos:
         # Skip symlinks (unix external_attr)
         mode = (info.external_attr >> 16) & 0o170000
         if mode == stat.S_IFLNK:
@@ -459,15 +511,27 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         target = os.path.realpath(os.path.join(dest_dir, info.filename))
         if not (target == dest_dir or target.startswith(dest_dir + os.sep)):
             raise RuntimeError(f"Zip Slip blocked: {info.filename}")
+        file_count += 1
+        if file_count > MAX_ZIP_FILES:
+            raise RuntimeError(f"Zip bomb blocked: >{MAX_ZIP_FILES} entries")
         if info.is_dir():
+            if info.file_size != 0:
+                raise RuntimeError(f"Zip bomb blocked: directory entry {info.filename} has nonzero size")
             os.makedirs(target, exist_ok=True)
         else:
+            if info.file_size > MAX_ZIP_FILE_BYTES:
+                raise RuntimeError(f"Zip bomb blocked: entry exceeds {MAX_ZIP_FILE_BYTES} bytes")
             os.makedirs(os.path.dirname(target), exist_ok=True)
+            written = 0
             with zf.open(info, 'r') as src, open(target, 'wb') as dst:
                 while True:
                     chunk = src.read(65536)
                     if not chunk:
                         break
+                    written += len(chunk)
+                    total_bytes += len(chunk)
+                    if written > MAX_ZIP_FILE_BYTES or total_bytes > MAX_ZIP_TOTAL_BYTES:
+                        raise RuntimeError("Zip bomb blocked: decompressed size cap exceeded")
                     dst.write(chunk)
 "#;
     let out = tokio::time::timeout(
@@ -1829,6 +1893,21 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
             assert!(priv_res.passed, "expected trusted allow_root=true verify to pass on 0700 dir: {}", priv_res.errors_md);
             assert!(priv_proj.path().join("build_out.txt").exists());
         }
+
+        // M3 regression guard: zip bomb (>10 MiB single entry) must be rejected
+        let bomb_zip = dir.path().join("bomb.zip");
+        let bomb_py = "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as zf:\n    zf.writestr('big.txt', b'0' * (11 * 1024 * 1024))\n";
+        let st = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(bomb_py)
+            .arg(&bomb_zip)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let bomb_err = extract_zip_safely(&bomb_zip).await.unwrap_err();
+        assert!(bomb_err.contains("Zip bomb"), "got: {bomb_err}");
+        let verify_err = verify_zip_outbox_archive(&bomb_zip).await.unwrap();
+        assert!(verify_err.contains("Zip bomb"), "got: {verify_err}");
     }
 
     #[tokio::test]

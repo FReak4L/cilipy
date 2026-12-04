@@ -1106,11 +1106,14 @@ async fn webapp_router_endpoints_health_shell_init_query_action_state_and_auth_r
     let dir = TempDir::new().unwrap();
     let store = Arc::new(WidgetStore::open(dir.path().join("widgets.json")).unwrap());
     let sp = builtin_widget("skills", Some(&json!({"tab": "inst"}))).unwrap();
-    let wid = store.register_webapp_widget(&sp, Some(100), Some(200), Some("wid-test-1")).unwrap();
+    let wid = store
+        .register_webapp_widget(&sp, Some(1000000001), Some(200), Some("wid-test-1"))
+        .unwrap();
 
     let token = "123456:ROUTER_TEST_TOKEN";
     let mut allowed = HashSet::new();
     allowed.insert(1000000001_i64);
+    allowed.insert(777777_i64);
     let bridge = MockWebAppBridge::new(false);
 
     let token_prov: TokenProvider = Arc::new(move || token.to_string());
@@ -1126,6 +1129,7 @@ async fn webapp_router_endpoints_health_shell_init_query_action_state_and_auth_r
     let expired_init = sign_init_data(token, r#"{"id":1000000001,"first_name":"F"}"#, now_unix - 200_000, None);
     let wrong_sig_init = sign_init_data("wrong:token", r#"{"id":1000000001,"first_name":"F"}"#, now_unix - 10, None);
     let unapproved_init = sign_init_data(token, r#"{"id":9001,"first_name":"S"}"#, now_unix - 10, None);
+    let other_approved_init = sign_init_data(token, r#"{"id":777777,"first_name":"Other"}"#, now_unix - 10, None);
 
     // 1. /healthz -> 200
     let r_health = app
@@ -1155,8 +1159,8 @@ async fn webapp_router_endpoints_health_shell_init_query_action_state_and_auth_r
         .unwrap();
     assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
 
-    // 3. Auth rejection cases on /api/w/{wid}/init (expired, wrong sig, unapproved uid)
-    for bad_init in [expired_init, wrong_sig_init, unapproved_init] {
+    // 3. Auth rejection cases on /api/w/{wid}/init (expired, wrong sig, unapproved uid, wrong private owner)
+    for bad_init in [expired_init, wrong_sig_init, unapproved_init, other_approved_init] {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/api/w/{wid}/init"))

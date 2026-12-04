@@ -686,26 +686,37 @@ async fn process_jsonrpc_message(
                 }
             }
         }
-        "resources/list" => Some((
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "resources": [
-                        {"uri": "agy://gateway/status", "name": "Gateway Status", "mimeType": "application/json", "description": "Live gateway health, enabled sections, and limits"},
-                        {"uri": "agy://models/catalog", "name": "Models Catalog", "mimeType": "application/json", "description": "Available Antigravity, Grok, and Venice Uncensored models"},
-                        {"uri": "agy://sessions/recent", "name": "Recent Sessions", "mimeType": "application/json", "description": "Recent bot conversations and active session ID"},
-                        {"uri": "agy://sessions/handoff", "name": "Session Handoff", "mimeType": "text/markdown", "description": "Current .handoff continuity summary"},
-                        {"uri": "agy://skillhub/roster", "name": "SkillHub Roster", "mimeType": "text/markdown", "description": "Superpowers, Anthropic Official Skills, and source matrix"},
-                        {"uri": "agy://optimizer/telemetry", "name": "Optimizer Telemetry", "mimeType": "application/json", "description": "RO cache hit rate, AI concurrency slots, and pool health"}
-                    ]
+        "resources/list" => {
+            let mut resources = vec![
+                json!({"uri": "agy://gateway/status", "name": "Gateway Status", "mimeType": "application/json", "description": "Live gateway health, enabled sections, and limits"}),
+            ];
+            if principal.has_section(SectionId::Models) {
+                resources.push(json!({"uri": "agy://models/catalog", "name": "Models Catalog", "mimeType": "application/json", "description": "Available Antigravity, Grok, and Venice Uncensored models"}));
+            }
+            if principal.has_section(SectionId::Sessions) {
+                resources.push(json!({"uri": "agy://sessions/recent", "name": "Recent Sessions", "mimeType": "application/json", "description": "Recent bot conversations and active session ID"}));
+                if principal.is_owner || principal.allow_root_access {
+                    resources.push(json!({"uri": "agy://sessions/handoff", "name": "Session Handoff", "mimeType": "text/markdown", "description": "Current .handoff continuity summary"}));
                 }
-            }),
-            None,
-        )),
+            }
+            if principal.has_section(SectionId::Skillhub) {
+                resources.push(json!({"uri": "agy://skillhub/roster", "name": "SkillHub Roster", "mimeType": "text/markdown", "description": "Superpowers, Anthropic Official Skills, and source matrix"}));
+            }
+            if principal.has_section(SectionId::Optimizer) {
+                resources.push(json!({"uri": "agy://optimizer/telemetry", "name": "Optimizer Telemetry", "mimeType": "application/json", "description": "RO cache hit rate, AI concurrency slots, and pool health"}));
+            }
+            Some((
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "resources": resources }
+                }),
+                None,
+            ))
+        }
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match read_resource(rt, uri).await {
+            match read_resource(rt, principal, uri).await {
                 Ok((mime, text)) => Some((
                     json!({
                         "jsonrpc": "2.0",
@@ -1072,7 +1083,11 @@ fn value_to_text(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-async fn read_resource(rt: &Arc<McpRuntime>, uri: &str) -> std::result::Result<(&'static str, String), String> {
+async fn read_resource(
+    rt: &Arc<McpRuntime>,
+    principal: &AuthenticatedPrincipal,
+    uri: &str,
+) -> std::result::Result<(&'static str, String), String> {
     match uri {
         "agy://gateway/status" => {
             let cfg = rt.cfg_store.snapshot();
@@ -1088,6 +1103,9 @@ async fn read_resource(rt: &Arc<McpRuntime>, uri: &str) -> std::result::Result<(
             Ok(("application/json", txt))
         }
         "agy://models/catalog" => {
+            if !principal.has_section(SectionId::Models) {
+                return Err("Permission denied: resource 'agy://models/catalog' requires 'models' section scope".to_string());
+            }
             let (_tx, rx) = watch::channel(false);
             let val = crate::sections::models::call_models_tool(
                 &rt.section_env.host,
@@ -1104,10 +1122,18 @@ async fn read_resource(rt: &Arc<McpRuntime>, uri: &str) -> std::result::Result<(
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))
         }
         "agy://sessions/recent" => {
+            if !principal.has_section(SectionId::Sessions) {
+                return Err("Permission denied: resource 'agy://sessions/recent' requires 'sessions' section scope".to_string());
+            }
             let val = rt.section_env.host.list_sessions(10);
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))
         }
         "agy://sessions/handoff" => {
+            if !principal.has_section(SectionId::Sessions)
+                || (!principal.is_owner && !principal.allow_root_access)
+            {
+                return Err("Permission denied: resource 'agy://sessions/handoff' requires owner/root sessions scope".to_string());
+            }
             let val = crate::sections::sessions::call_sessions_tool(
                 &*rt.section_env.host,
                 &rt.section_env.state_dir,
@@ -1115,12 +1141,16 @@ async fn read_resource(rt: &Arc<McpRuntime>, uri: &str) -> std::result::Result<(
                 "session_handoff_read",
                 &json!({}),
             )?;
+            let raw = val.get("content").and_then(Value::as_str).unwrap_or("");
             Ok((
                 "text/markdown",
-                val.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                agy_ext::mcp_client::redact_secrets_in_text(raw),
             ))
         }
         "agy://skillhub/roster" => {
+            if !principal.has_section(SectionId::Skillhub) {
+                return Err("Permission denied: resource 'agy://skillhub/roster' requires 'skillhub' section scope".to_string());
+            }
             let txt = agy_ext::skill_hub::call_hub_tool(
                 &rt.section_env.state_dir,
                 "skillhub_catalog",
@@ -1130,6 +1160,9 @@ async fn read_resource(rt: &Arc<McpRuntime>, uri: &str) -> std::result::Result<(
             Ok(("text/markdown", txt))
         }
         "agy://optimizer/telemetry" => {
+            if !principal.has_section(SectionId::Optimizer) {
+                return Err("Permission denied: resource 'agy://optimizer/telemetry' requires 'optimizer' section scope".to_string());
+            }
             let (hits, misses) = agy_ext::mcp_client::global_mcp_pool().ro_cache_stats();
             let txt = serde_json::to_string_pretty(&json!({
                 "ro_cache_hits": hits,
