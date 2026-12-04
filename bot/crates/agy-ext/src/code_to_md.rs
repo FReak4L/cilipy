@@ -1155,8 +1155,15 @@ fn resolve_prospective_path(path: &Path) -> Result<PathBuf, String> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Ok(canon);
     }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed resolving current dir: {e}"))?
+            .join(path)
+    };
     let mut norm = PathBuf::new();
-    for comp in path.components() {
+    for comp in abs.components() {
         match comp {
             std::path::Component::ParentDir => {
                 norm.pop();
