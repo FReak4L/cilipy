@@ -1571,16 +1571,16 @@ fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<()
 }
 
 /// Atomically write bytes to `dest` without following a symlink at `dest` (CWE-22/CWE-59),
-/// preserving any existing destination's Unix permission bits before writing bytes (CWE-732).
+/// preserving any existing destination's Unix GID and permission bits before writing bytes (CWE-732).
 fn atomic_write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
-    let existing_mode: Option<u32> = match std::fs::symlink_metadata(dest) {
+    let existing_unix: Option<(u32, u32)> = match std::fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing to write through symlink {}", dest.display()));
             }
-            use std::os::unix::fs::PermissionsExt;
-            Some(meta.permissions().mode() & 0o777)
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            Some((meta.permissions().mode() & 0o777, meta.gid()))
         }
         Err(_) => None,
     };
@@ -1616,16 +1616,33 @@ fn atomic_write_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if let Some(mode) = existing_mode {
+        if existing_unix.is_some() {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
+            // Start strictly 0600 before restoring original GID and mode (zero exposure window).
+            opts.mode(0o600);
         }
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
         #[cfg(unix)]
-        if let Some(mode) = existing_mode {
-            use std::os::unix::fs::PermissionsExt;
+        if let Some((mode, orig_gid)) = existing_unix {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let cur_gid = file
+                .metadata()
+                .map_err(|e| format!("failed statting temp file {}: {e}", tmp_path.display()))?
+                .gid();
+            if cur_gid != orig_gid {
+                // SAFETY: `file` is a valid open descriptor and `libc::uid_t::MAX` leaves UID unchanged.
+                let rc = unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, orig_gid) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "failed restoring group {orig_gid} on {}: {err}",
+                        tmp_path.display()
+                    ));
+                }
+            }
             file.set_permissions(std::fs::Permissions::from_mode(mode))
                 .map_err(|e| format!("failed restoring mode on {}: {e}", tmp_path.display()))?;
         }
