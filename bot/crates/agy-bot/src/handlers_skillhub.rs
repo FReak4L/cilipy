@@ -118,7 +118,11 @@ pub async fn handle_skillhub_cb(
         }
         "sources" => {
             ctx.ack(&cq.id, None, false).await;
-            send(ctx, Some(cq), chat_id, uid, "Skill Hub · sources", &skill_hub::sources_summary(&sd)).await;
+            let sd2 = sd.clone();
+            let out = tokio::task::spawn_blocking(move || skill_hub::sources_summary(&sd2))
+                .await
+                .unwrap_or_else(|e| format!("sources failed: {e}"));
+            send(ctx, Some(cq), chat_id, uid, "Skill Hub · sources", &out).await;
         }
         "stats" => {
             ctx.ack(&cq.id, None, false).await;
@@ -213,7 +217,13 @@ pub async fn cmd_skillhub(ctx: &Arc<BotCtx>, msg: &Message, arg: &str) {
             .unwrap_or_else(|e| e);
             send(ctx, None, chat, uid, "Skill Hub · Superpowers", &out).await;
         }
-        "sources" => send(ctx, None, chat, uid, "Skill Hub · sources", &skill_hub::sources_summary(&sd)).await,
+        "sources" => {
+            let sd2 = sd.clone();
+            let out = tokio::task::spawn_blocking(move || skill_hub::sources_summary(&sd2))
+                .await
+                .unwrap_or_else(|e| format!("sources failed: {e}"));
+            send(ctx, None, chat, uid, "Skill Hub · sources", &out).await;
+        }
         "stats" => {
             let out = skill_hub::call_hub_tool(&sd, "skillhub_stats", &json!({})).await.unwrap_or_else(|e| e);
             send(ctx, None, chat, uid, "Skill Hub · stats", &out).await;
@@ -221,10 +231,20 @@ pub async fn cmd_skillhub(ctx: &Arc<BotCtx>, msg: &Message, arg: &str) {
         "add" => {
             let mut it = rest.split_whitespace();
             let out = match it.next() {
-                Some(spec) => match skill_hub::add_source(&sd, spec, it.next()) {
-                    Ok(s) => format!("added {} ({}) — run /skillhub sync {}", s.id, s.repo, s.id),
-                    Err(e) => e.to_string(),
-                },
+                Some(spec) => {
+                    let sd2 = sd.clone();
+                    let spec_s = spec.to_string();
+                    let id_s = it.next().map(str::to_string);
+                    match tokio::task::spawn_blocking(move || {
+                        skill_hub::add_source(&sd2, &spec_s, id_s.as_deref())
+                    })
+                    .await
+                    {
+                        Ok(Ok(s)) => format!("added {} ({}) — run /skillhub sync {}", s.id, s.repo, s.id),
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => e.to_string(),
+                    }
+                }
                 None => "usage: /skillhub add owner/repo [id]".into(),
             };
             send(ctx, None, chat, uid, "Skill Hub", &out).await;
@@ -256,7 +276,7 @@ pub async fn cmd_skillhub(ctx: &Arc<BotCtx>, msg: &Message, arg: &str) {
                 send(ctx, None, chat, uid, "Skill Hub", "usage: /skillhub show <id|name>").await;
                 return;
             }
-            let out = skill_hub::call_hub_tool(&sd, "skillhub_get", &json!({ "id": rest, "max_chars": 3200 }))
+            let out = skill_hub::call_hub_tool(&sd, "skillhub_get", &json!({ "id": rest, "max_chars": 2400 }))
                 .await
                 .unwrap_or_else(|e| e);
             send(ctx, None, chat, uid, "Skill Hub · document", &out).await;

@@ -145,6 +145,7 @@ fn shared_direct_http_client() -> Result<reqwest::Client> {
 /// Safe read-only/research MCP servers non-root users may invoke via `call_mcp_tool`.
 const NON_ROOT_ALLOWED_MCPS: &[&str] = &[
     "search-v3",
+    "skillhub",
     "skillport",
     "skills-catalog",
     "context7",
@@ -1889,12 +1890,15 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "skillhub_search",
-                "description": "Search the local Claude Code ecosystem hub (Superpowers, Anthropic skills, ECC, wshobson, Matt Pocock, VoltAgent, Composio, system prompts). Syntax: terms, +must, -not, \"phrase\", /regex/i, prefix*, fuzzy~ / fuzzy~2, name:/desc:/tag:/body:/source:/kind:skill|agent|command|rule|prompt|doc/path: (including name:/regex/ and name:\"phrase\"), lines:<200, chars:>1000, tokens:<1500, sort:-lines, dedup:off.",
+                "description": "Search SkillHub. Syntax: terms, +must, -not, \"phrase\", /re/i, pre*, fuz~, mode:analytical|spatial|adversarial|strategic|eq|builder|epistemic, kind:, source:, lines:<300.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Search query" },
-                        "limit": { "type": "integer", "description": "Max hits (default 10, max 50)" }
+                        "limit": { "type": "integer", "description": "Max hits (default 10, max 50)" },
+                        "mode": { "type": "string", "enum": ["compact", "cards", "detailed"], "description": "Default compact (~70% fewer tokens)" },
+                        "max_tokens": { "type": "integer", "description": "Token budget (default 1200)" },
+                        "snippets": { "type": "integer", "description": "0..2 snippet lines" }
                     },
                     "required": ["query"]
                 }
@@ -1904,14 +1908,16 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "skillhub_catalog",
-                "description": "Browse the Skill Hub ecosystem roster (Superpowers, Anthropic skills, source/kind matrix) or list paginated entries filtered by source and/or kind.",
+                "description": "Browse SkillHub catalog: summary matrix + Superpowers/Anthropic roster, or paginated source/kind filter.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "source": { "type": "string", "description": "Optional source id (e.g. superpowers, anthropic-skills, ecc, mattpocock-skills, wshobson-agents)" },
-                        "kind": { "type": "string", "description": "Optional kind: skill, agent, command, rule, prompt, or doc" },
-                        "offset": { "type": "integer", "description": "Pagination offset (default 0)" },
-                        "limit": { "type": "integer", "description": "Max items (default 50, max 200)" }
+                        "source": { "type": "string", "description": "Optional source id" },
+                        "kind": { "type": "string", "enum": ["skill", "agent", "command", "rule", "prompt", "doc"] },
+                        "mode": { "type": "string", "enum": ["summary", "compact", "full"] },
+                        "offset": { "type": "integer", "description": "Default 0" },
+                        "limit": { "type": "integer", "description": "Default 25, max 200" },
+                        "max_tokens": { "type": "integer", "description": "Default 1200" }
                     }
                 }
             }
@@ -1920,15 +1926,19 @@ pub fn agent_tools_schema_for(allow_root: bool, allow_sandbox: bool) -> Vec<Valu
             "type": "function",
             "function": {
                 "name": "skillhub_get",
-                "description": "Read a skill hub document by id (from skillhub_search/skillhub_catalog) or exact name. Supports reading specific sections or line ranges.",
+                "description": "Read SkillHub doc progressively: mode=\"outline\" (TOC+~tok), \"card\", \"summary\" (compressed), or \"full\" w/ section/sections[]/start_line..end_line.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "Document id or name" },
-                        "max_chars": { "type": "integer", "description": "Default 20000" },
+                        "mode": { "type": "string", "enum": ["outline", "card", "summary", "full"], "description": "Default outline for bare id (saves 80%+ tokens); full when section/start_line given" },
+                        "max_chars": { "type": "integer", "description": "Default 8000" },
+                        "max_tokens": { "type": "integer", "description": "Optional token cap" },
+                        "section": { "type": "string", "description": "Single markdown heading to extract" },
+                        "sections": { "type": "array", "items": { "type": "string" }, "description": "Multiple headings in 1 call" },
                         "start_line": { "type": "integer", "description": "Optional 1-based start line" },
                         "end_line": { "type": "integer", "description": "Optional 1-based end line" },
-                        "section": { "type": "string", "description": "Optional markdown heading name to extract" }
+                        "strip_code": { "type": "boolean", "description": "Collapse code blocks" }
                     },
                     "required": ["id"]
                 }
@@ -2745,6 +2755,7 @@ fn is_web_or_fetch_rpc(tool_name: &str, tool_args: &Value) -> bool {
             .to_ascii_lowercase();
         if server == "search-v3"
             || server == "browser"
+            || server == "skillhub"
             || matches!(
                 tool.as_str(),
                 "web_search"
@@ -3992,7 +4003,10 @@ async fn execute_core_agent_tool(
                     "Error: MCP call budget exceeded ({MAX_MCP_CALLS_PER_TURN} calls per turn). Use gathered data or built-in tools to finish."
                 );
             }
-            if server.eq_ignore_ascii_case("search-v3") || server.eq_ignore_ascii_case("browser") {
+            if server.eq_ignore_ascii_case("search-v3")
+                || server.eq_ignore_ascii_case("browser")
+                || server.eq_ignore_ascii_case("skillhub")
+            {
                 state.mark_tainted();
             }
             let timeout = args
@@ -4312,6 +4326,8 @@ async fn execute_core_agent_tool(
         }
 
         "skillhub_search" | "skillhub_get" | "skillhub_catalog" => {
+            // Untrusted third-party GitHub repo content taints the turn (CWE-1427 defense).
+            state.mark_tainted();
             match crate::skill_hub::call_hub_tool(&cfg.state_dir, name, args).await {
                 Ok(s) => compact_tool_output(&s, active_tool_output_cap()),
                 Err(e) => format!("Error: {}", compact_tool_output(&e, active_tool_output_cap())),
@@ -4777,7 +4793,7 @@ fn strip_markup_re() -> Option<&'static Regex> {
             r"</?[｜|]DSML[｜|][^>]*>|",
             // GLM/Qwen/Heretic XML function-call formats (strictly complete self-closing or matched closing tags so normal prose mentioning `<read_file>` is NEVER truncated!)
             r"<function=[a-z_]+>.*?(?:</function>|$)|",
-            r#"<(?:execute_code|read_file|write_file|patch_file|edit_file|run_command|list_dir|grep_files|glob_files|repo_map|diff_files|assemble_slots|discover_mcp_tools|call_mcp_tool|batch_read|multi_edit|file_editor|search_skills|load_skill)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:/>|>.*?</(?:execute_code|read_file|write_file|patch_file|edit_file|run_command|list_dir|grep_files|glob_files|repo_map|diff_files|assemble_slots|discover_mcp_tools|call_mcp_tool|batch_read|multi_edit|file_editor|search_skills|load_skill)>)"#
+            r#"<(?:execute_code|read_file|write_file|patch_file|edit_file|run_command|list_dir|grep_files|glob_files|repo_map|diff_files|assemble_slots|discover_mcp_tools|call_mcp_tool|batch_read|multi_edit|file_editor|search_skills|load_skill|skillhub_search|skillhub_catalog|skillhub_get|skillhub_sources|skillhub_stats)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:/>|>.*?</(?:execute_code|read_file|write_file|patch_file|edit_file|run_command|list_dir|grep_files|glob_files|repo_map|diff_files|assemble_slots|discover_mcp_tools|call_mcp_tool|batch_read|multi_edit|file_editor|search_skills|load_skill|skillhub_search|skillhub_catalog|skillhub_get|skillhub_sources|skillhub_stats)>)"#
         ))
         .ok()
     })

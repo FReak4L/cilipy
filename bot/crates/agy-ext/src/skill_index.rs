@@ -219,12 +219,52 @@ fn fx_bytes(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+#[inline]
+fn is_combining_or_tatweel(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+    )
+}
+
+#[inline]
+fn normalize_script_char(c: char) -> char {
+    match c {
+        'ي' | 'ى' | 'ئ' => 'ی',
+        'ك' => 'ک',
+        'ة' => 'ه',
+        'أ' | 'إ' | 'آ' => 'ا',
+        '۰'..='۹' => (b'0' + (c as u32 - '۰' as u32) as u8) as char,
+        '٠'..='٩' => (b'0' + (c as u32 - '٠' as u32) as u8) as char,
+        _ => c,
+    }
+}
+
+/// Accurate UTF-8 / multilingual token estimator matching `agy-mcp-gateway` (`optimizer.rs`).
+pub(crate) fn estimate_tokens_accurate(text: &str) -> u32 {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii.div_ceil(4) + (non_ascii * 10).div_ceil(17)) as u32
+}
+
 fn stem(w: &mut String) {
     if w.len() < 4 || !w.bytes().all(|b| b.is_ascii_lowercase()) {
         return;
     }
     let n = w.len();
     let ends = |s: &str, keep: usize| w.ends_with(s) && n - s.len() >= keep;
+    let mut stripped_ing_ed = false;
     let (cut, add) = if ends("ies", 3) {
         (3, "y")
     } else if ends("sses", 3)
@@ -235,8 +275,12 @@ fn stem(w: &mut String) {
     {
         (2, "")
     } else if ends("ing", 4) {
+        stripped_ing_ed = true;
         (3, "")
-    } else if (ends("ed", 3) && !w.ends_with("eed")) || ends("ly", 4) {
+    } else if ends("ed", 3) && !w.ends_with("eed") {
+        stripped_ing_ed = true;
+        (2, "")
+    } else if ends("ly", 4) {
         (2, "")
     } else if w.ends_with('s') && !(w.ends_with("ss") || w.ends_with("us") || w.ends_with("is")) {
         (1, "")
@@ -245,6 +289,49 @@ fn stem(w: &mut String) {
     };
     w.truncate(n - cut);
     w.push_str(add);
+    if stripped_ing_ed {
+        // Undouble trailing doubled consonants from -ing/-ed (debugg->debug, plann->plan, mapp->map)
+        // while keeping short 3-letter words like `add` and natural doubles `ss`/`ll`/`zz`.
+        let b = w.as_bytes();
+        if b.len() >= 4
+            && b[b.len() - 1] == b[b.len() - 2]
+            && matches!(
+                b[b.len() - 1],
+                b'b' | b'd' | b'f' | b'g' | b'm' | b'n' | b'p' | b'r' | b't'
+            )
+        {
+            w.pop();
+        }
+        // Align common silent-e stems after -ing/-ed stripping (caching->cache, writing->write, parsing->parse).
+        let restore_e = match w.as_str() {
+            "cach" => Some("cache"),
+            "writ" => Some("write"),
+            "pars" => Some("parse"),
+            "rout" => Some("route"),
+            "configur" => Some("configure"),
+            "optimiz" => Some("optimize"),
+            "analyz" => Some("analyze"),
+            "compil" => Some("compile"),
+            "manag" => Some("manage"),
+            "creat" => Some("create"),
+            "updat" => Some("update"),
+            "delet" => Some("delete"),
+            "generat" => Some("generate"),
+            "validat" => Some("validate"),
+            "authenticat" => Some("authenticate"),
+            "authoriz" => Some("authorize"),
+            "serializ" => Some("serialize"),
+            "schedul" => Some("schedule"),
+            "summariz" => Some("summarize"),
+            "structur" => Some("structure"),
+            "diagnos" => Some("diagnose"),
+            _ => None,
+        };
+        if let Some(full) = restore_e {
+            w.clear();
+            w.push_str(full);
+        }
+    }
 }
 
 fn emit_tok(s: &mut String, is_joined: bool, emit: &mut dyn FnMut(&str, bool)) {
@@ -264,10 +351,40 @@ fn tokenize(text: &str, joined: bool, emit: &mut dyn FnMut(&str, bool)) {
             part.clear();
         }
     }
-    let mut it = text.chars().peekable();
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
     let mut prev = ' ';
-    while let Some(c) = it.next() {
-        let next = it.peek().copied().unwrap_or(' ');
+    while i < len {
+        let raw_c = chars[i];
+        // Preserve canonical tech language tokens: C++, C#, F#
+        if i + 1 < len && !prev.is_alphanumeric() {
+            let low = raw_c.to_ascii_lowercase();
+            if low == 'c' && i + 2 < len && chars[i + 1] == '+' && chars[i + 2] == '+' {
+                end_part(&mut part, &mut nparts, emit);
+                emit("cpp", false);
+                prev = '+';
+                i += 3;
+                continue;
+            }
+            if (low == 'c' || low == 'f') && chars[i + 1] == '#' {
+                end_part(&mut part, &mut nparts, emit);
+                emit(if low == 'c' { "csharp" } else { "fsharp" }, false);
+                prev = '#';
+                i += 2;
+                continue;
+            }
+        }
+        if is_combining_or_tatweel(raw_c) {
+            i += 1;
+            continue;
+        }
+        let c = normalize_script_char(raw_c);
+        let next = chars
+            .get(i + 1)
+            .copied()
+            .map(normalize_script_char)
+            .unwrap_or(' ');
         if c.is_alphanumeric() {
             let camel = (prev.is_lowercase() && c.is_uppercase())
                 || (prev.is_uppercase() && c.is_uppercase() && next.is_lowercase());
@@ -279,14 +396,19 @@ fn tokenize(text: &str, joined: bool, emit: &mut dyn FnMut(&str, bool)) {
             } else {
                 part.extend(c.to_lowercase());
             }
-            if joined && c.is_ascii() {
-                join.push(c.to_ascii_lowercase());
-            } else if joined {
-                join.extend(c.to_lowercase());
+            if joined {
+                if c.is_ascii() {
+                    join.push(c.to_ascii_lowercase());
+                } else {
+                    join.extend(c.to_lowercase());
+                }
             }
         } else {
             end_part(&mut part, &mut nparts, emit);
-            if !((c == '-' || c == '_') && prev.is_alphanumeric() && next.is_alphanumeric()) {
+            let is_joiner = matches!(c, '-' | '_' | '\u{200C}' | '.' | '/')
+                && prev.is_alphanumeric()
+                && next.is_alphanumeric();
+            if !is_joiner {
                 if joined && nparts >= 2 {
                     emit_tok(&mut join, true, emit);
                 }
@@ -295,6 +417,7 @@ fn tokenize(text: &str, joined: bool, emit: &mut dyn FnMut(&str, bool)) {
             }
         }
         prev = c;
+        i += 1;
     }
     end_part(&mut part, &mut nparts, emit);
     if joined && nparts >= 2 {
@@ -302,11 +425,15 @@ fn tokenize(text: &str, joined: bool, emit: &mut dyn FnMut(&str, bool)) {
     }
 }
 
-/// Normalize a name/query phrase for exact-name matching: lowercase, collapse separators to single space.
+/// Normalize a name/query phrase for exact-name matching: lowercase, normalize script, collapse separators.
 fn norm_name_key(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = true;
-    for c in s.chars() {
+    for raw_c in s.chars() {
+        if is_combining_or_tatweel(raw_c) {
+            continue;
+        }
+        let c = normalize_script_char(raw_c);
         if c.is_alphanumeric() {
             if c.is_ascii() {
                 out.push(c.to_ascii_lowercase());
@@ -327,7 +454,7 @@ fn norm_name_key(s: &str) -> String {
 
 /// Return `(byte_offset, line_offset)` past a leading YAML frontmatter block (`---\n...\n---\n`).
 /// Returns `(0, 0)` if no valid closing delimiter exists.
-fn frontmatter_body_start(text: &str) -> (usize, usize) {
+pub(crate) fn frontmatter_body_start(text: &str) -> (usize, usize) {
     let bom = usize::from(text.starts_with('\u{feff}')) * 3;
     let rest = &text[bom..];
     let after_open = if let Some(s) = rest.strip_prefix("---\r\n") {
@@ -544,17 +671,20 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 #[inline]
-fn char_mask(s: &str) -> u32 {
-    let mut m = 0u32;
+fn char_mask(s: &str) -> u64 {
+    let mut m = 0u64;
     for c in s.chars() {
         let bit = if c.is_ascii_lowercase() {
             (c as u8 - b'a') as u32
+        } else if c.is_ascii_digit() {
+            26 + (c as u8 - b'0') as u32
         } else if c.is_ascii() {
-            26 + ((c as u32) % 5)
+            36 + ((c as u32) % 4)
         } else {
-            31
+            // Hash non-ASCII scripts (Persian, Arabic, CJK, Latin ext) across 24 bits for real pruning.
+            40 + (((c as u32).wrapping_mul(2_654_435_761) >> 24) % 24)
         };
-        m |= 1u32 << bit;
+        m |= 1u64 << bit;
     }
     m
 }
@@ -635,21 +765,25 @@ impl Myers {
     }
 }
 fn osa_dp(a: &[char], b: &[char]) -> usize {
-    let mut d: Vec<Vec<usize>> = (0..=a.len())
-        .map(|i| (0..=b.len()).map(|j| if i == 0 { j } else { i }).collect())
-        .collect();
+    let bl = b.len();
+    let mut prev2 = vec![0usize; bl + 1];
+    let mut prev1: Vec<usize> = (0..=bl).collect();
+    let mut curr = vec![0usize; bl + 1];
     for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let mut v = (d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]))
-                .min(d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1);
+        curr[0] = i;
+        for j in 1..=bl {
+            let mut v = (prev1[j - 1] + usize::from(a[i - 1] != b[j - 1]))
+                .min(prev1[j] + 1)
+                .min(curr[j - 1] + 1);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 1);
+                v = v.min(prev2[j - 2] + 1);
             }
-            d[i][j] = v;
+            curr[j] = v;
         }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
     }
-    d[a.len()][b.len()]
+    prev1[bl]
 }
 
 // ---------------------------------------------------------------- regex literal analysis
@@ -840,16 +974,23 @@ fn analyze(h: &Hir) -> Info {
         }
     }
 }
-fn compile(p: &str, ci: bool, literal: bool) -> Result<(Regex, Tq), String> {
-    let src = if literal {
-        regex::escape(p)
-    } else {
-        p.to_string()
-    };
-    let re = RegexBuilder::new(&src)
+const REGEX_SIZE_LIMIT: usize = 512 * 1024;
+const REGEX_DFA_SIZE_LIMIT: usize = 512 * 1024;
+const REGEX_NEST_LIMIT: u32 = 64;
+const MAX_QUERY_BYTES: usize = 2048;
+const MAX_QUERY_CLAUSES: usize = 32;
+const MAX_FUZZY_CLAUSES: usize = 4;
+const MAX_PATTERN_CLAUSES: usize = 8;
+const MAX_FUZZY_TERM_LEN: usize = 48;
+const MAX_FUZZY_CANDIDATE_CHECKS: usize = 25_000;
+
+fn compile_bounded_regex(src: &str, ci: bool, multi_line: bool) -> Result<Regex, String> {
+    RegexBuilder::new(src)
         .case_insensitive(ci)
-        .multi_line(true)
-        .size_limit(1 << 20)
+        .multi_line(multi_line)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .nest_limit(REGEX_NEST_LIMIT)
         .build()
         .map_err(|e| {
             e.to_string()
@@ -858,10 +999,20 @@ fn compile(p: &str, ci: bool, literal: bool) -> Result<(Regex, Tq), String> {
                 .unwrap_or("")
                 .trim()
                 .to_string()
-        })?;
+        })
+}
+
+fn compile(p: &str, ci: bool, literal: bool) -> Result<(Regex, Tq), String> {
+    let src = if literal {
+        regex::escape(p)
+    } else {
+        p.to_string()
+    };
+    let re = compile_bounded_regex(&src, ci, true)?;
     let tq = regex_syntax::ParserBuilder::new()
         .case_insensitive(ci)
         .multi_line(true)
+        .nest_limit(REGEX_NEST_LIMIT)
         .build()
         .parse(&src)
         .map_or(Tq::All, |h| analyze(&h).full());
@@ -886,6 +1037,8 @@ struct TermQ {
     text: String,
     mode: Mode,
     mask: u8,
+    /// Optional weighted DisMax alternatives in the same clause (compound fallbacks + EN/FA/IQ/EQ synonyms).
+    alts: Vec<(String, f32)>,
 }
 struct PatQ {
     occur: Occur,
@@ -912,12 +1065,15 @@ enum SortKey {
     Name,
     KindName,
 }
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 19] = [
     "name",
+    "title",
     "desc",
     "description",
     "tag",
     "tags",
+    "heading",
+    "headings",
     "body",
     "source",
     "kind",
@@ -928,6 +1084,7 @@ const FIELDS: [&str; 15] = [
     "tokens",
     "sort",
     "dedup",
+    "mode",
 ];
 
 fn lex(q: &str) -> Vec<Raw> {
@@ -1014,6 +1171,53 @@ fn lex(q: &str) -> Vec<Raw> {
     out
 }
 
+/// EN/FA + IQ/EQ/Multi-Intelligence concept synonyms injected as discounted DisMax alternatives (w = 0.45).
+fn concept_synonyms(term: &str) -> &'static [&'static str] {
+    match term {
+        "tdd" => &["testdriven", "test", "testing"],
+        "rca" => &["root", "cause", "debug"],
+        "debug" | "debugger" => &["troubleshoot", "diagnose", "bug"],
+        "iq" => &["cognitive", "reasoning", "analytical"],
+        "eq" => &["emotional", "empathy", "tone", "sycophancy", "behavioral"],
+        "arch" => &["architecture", "design", "system"],
+        "sec" | "appsec" => &["security", "owasp", "audit", "vulnerability"],
+        "k8s" => &["kubernetes"],
+        "prompting" => &["prompt", "engineering"],
+        "mapping" => &["map", "graph", "dependency", "cognitive"],
+        "دیباگ" | "خطایابی" | "باگ" => &["debug", "root", "cause", "bug"],
+        "معماری" => &["architecture", "design", "system"],
+        "امنیت" | "امنیتی" => &["security", "audit", "owasp", "review"],
+        "تست" => &["test", "tdd", "verification"],
+        "پرامپت" => &["prompt", "engineering", "system"],
+        "هوش" | "هیجانی" | "رفتار" => &["cognitive", "eq", "behavioral", "tone", "reasoning"],
+        "نقشه" | "مپ" => &["map", "graph", "dependency", "architecture"],
+        "بازبینی" => &["review", "audit", "verification"],
+        "برنامه" | "برنامه‌ریزی" | "برنامهریزی" => &["plan", "spec", "writing"],
+        "کمپرس" | "توکن" | "کانتکست" => &["compact", "context", "token", "optimize"],
+        _ => &[],
+    }
+}
+
+/// Deterministic cognitive-mode query expansion (`mode:analytical|spatial|adversarial|strategic|eq|builder|epistemic`).
+fn cognitive_mode_terms(mode: &str) -> Option<&'static [&'static str]> {
+    match mode.to_ascii_lowercase().as_str() {
+        "analytical" | "debug" | "rca" => Some(&["debug", "root", "cause", "diagnose"]),
+        "spatial" | "mapping" | "arch" | "architecture" => {
+            Some(&["architecture", "graph", "dependency", "design"])
+        }
+        "adversarial" | "security" | "redteam" | "audit" => {
+            Some(&["security", "audit", "threat", "review"])
+        }
+        "strategic" | "plan" | "planning" => Some(&["plan", "spec", "tradeoff", "design"]),
+        "eq" | "behavioral" | "prompt" | "prompting" => {
+            Some(&["prompt", "behavioral", "tone", "review"])
+        }
+        "builder" | "tdd" | "code" => Some(&["tdd", "test", "code", "refactor"]),
+        "epistemic" | "verify" | "verification" => Some(&["verification", "test", "review"]),
+        _ => None,
+    }
+}
+
 fn word_terms(w: &str, occur: Occur, mask: u8, out: &mut Vec<TermQ>) {
     let (base, mode) = if let Some(b) = w.strip_suffix('*') {
         (b, Mode::Prefix)
@@ -1024,25 +1228,101 @@ fn word_terms(w: &str, occur: Occur, mask: u8, out: &mut Vec<TermQ>) {
     } else {
         (w, Mode::Exact)
     };
-    let mut push = |t: &str, _joined: bool| {
-        out.push(TermQ {
-            occur,
-            text: t.to_string(),
-            mode,
-            mask,
-        })
-    };
     if mode == Mode::Prefix {
         let p: String = base
             .chars()
+            .filter(|c| !is_combining_or_tatweel(*c))
+            .map(normalize_script_char)
             .flat_map(char::to_lowercase)
             .filter(|c| c.is_alphanumeric())
             .collect();
         if !p.is_empty() {
-            push(&p, false);
+            out.push(TermQ {
+                occur,
+                text: p,
+                mode,
+                mask,
+                alts: Vec::new(),
+            });
         }
+        return;
+    }
+    // Emit joined + split forms so CamelCase / tech compounds (`TypeScript`, `OAuth2`, `gRPC`,
+    // `Node.js`, `CI/CD`, `C++`, `برنامه‌نویسی`) match cleanly inside a single DisMax clause.
+    let mut parts: Vec<String> = Vec::new();
+    let mut joined_tok: Option<String> = None;
+    tokenize(base, true, &mut |t: &str, is_joined: bool| {
+        if is_joined {
+            joined_tok = Some(t.to_string());
+        } else {
+            parts.push(t.to_string());
+        }
+    });
+    // Also capture raw alphanumeric lowercase joined form when a 1-char prefix was dropped (e.g. `OAuth2`, `gRPC`, `mTLS`, `iOS`).
+    if joined_tok.is_none() {
+        let raw_flat: String = base
+            .chars()
+            .filter(|c| !is_combining_or_tatweel(*c))
+            .map(normalize_script_char)
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if raw_flat.chars().count() >= 2
+            && parts.len() == 1
+            && raw_flat != parts[0]
+            && base.chars().any(|c| c.is_uppercase() || matches!(c, '-' | '_' | '.' | '/' | '\u{200C}'))
+        {
+            let mut stemmed_flat = raw_flat;
+            stem(&mut stemmed_flat);
+            if stemmed_flat != parts[0] && !is_stop(&stemmed_flat) {
+                joined_tok = Some(stemmed_flat);
+            }
+        }
+    }
+
+    if let Some(j) = joined_tok {
+        let mut alts: Vec<(String, f32)> = Vec::new();
+        // Keep split-token alternatives for optional (`Occur::Should`) scoring only, so required (`+Node.js`)
+        // and excluded (`-Node.js`) filters strictly require/exclude the compound itself.
+        if occur == Occur::Should {
+            for p in &parts {
+                if p != &j {
+                    alts.push((p.clone(), 0.6));
+                }
+            }
+            if mode == Mode::Exact {
+                for &syn in concept_synonyms(&j) {
+                    if syn != j && !alts.iter().any(|(a, _)| a == syn) {
+                        alts.push((syn.to_string(), 0.45));
+                    }
+                }
+            }
+        }
+        out.push(TermQ {
+            occur,
+            text: j,
+            mode,
+            mask,
+            alts,
+        });
     } else {
-        tokenize(base, false, &mut push);
+        for p in parts {
+            let mut alts: Vec<(String, f32)> = Vec::new();
+            if mode == Mode::Exact && occur == Occur::Should {
+                for &syn in concept_synonyms(&p) {
+                    if syn != p && !alts.iter().any(|(a, _)| a == syn) {
+                        alts.push((syn.to_string(), 0.45));
+                    }
+                }
+            }
+            out.push(TermQ {
+                occur,
+                text: p,
+                mode,
+                mask,
+                alts,
+            });
+        }
     }
 }
 
@@ -1076,10 +1356,18 @@ fn parse_range(v: &str) -> Option<(u32, u32)> {
 
 fn clip(s: &str) -> String {
     let t = s.trim();
-    t.char_indices()
-        .nth(200)
-        .map_or(t, |(i, _)| &t[..i])
-        .to_string()
+    match t.char_indices().nth(200) {
+        None => t.to_string(),
+        Some((i, _)) => {
+            let slice = &t[..i];
+            if let Some(ws) = slice.rfind(char::is_whitespace) {
+                if ws > 120 {
+                    return format!("{}...", slice[..ws].trim_end());
+                }
+            }
+            format!("{}...", slice.trim_end())
+        }
+    }
 }
 
 // ---------------------------------------------------------------- scratch workspace
@@ -1265,15 +1553,8 @@ fn term_pass(docs: &[DocInput]) -> TermPass {
         doc.tags.iter().for_each(|t| add(2, t));
         let (boff, bline) = frontmatter_body_start(&doc.body);
         p.body_start.push((boff as u32, bline as u32));
-        for line in doc.body[boff..].lines() {
-            add(
-                if line.trim_start().starts_with('#') {
-                    3
-                } else {
-                    4
-                },
-                line,
-            );
+        for (_, line, is_heading) in body_lines_with_heading_flag(&doc.body[boff..]) {
+            add(if is_heading { 3 } else { 4 }, line);
         }
         toks.sort_unstable();
         let (mut i, mut last) = (0, u32::MAX);
@@ -1466,7 +1747,7 @@ pub struct SkillIndex {
     terms: Vec<String>,
     term_ht: Vec<u32>,
     ht_mask: usize,
-    by_len: Vec<Vec<(u32, u32)>>,
+    by_len: Vec<Vec<(u32, u64)>>,
     df: Vec<u32>,
     idf: Vec<f32>,
     fields: [FieldIndex; NF],
@@ -1546,8 +1827,8 @@ impl SkillIndex {
             term_ht[slot] = id as u32;
         }
 
-        // by_len with 32-bit character-set mask for fast fuzzy pruning.
-        let mut by_len: Vec<Vec<(u32, u32)>> = Vec::new();
+        // by_len with 64-bit character-set mask for fast ASCII + Unicode fuzzy pruning.
+        let mut by_len: Vec<Vec<(u32, u64)>> = Vec::new();
         for (id, t) in terms.iter().enumerate() {
             let l = t.chars().count();
             if by_len.len() <= l {
@@ -1960,6 +2241,24 @@ impl SkillIndex {
             .unwrap_or_default()
     }
 
+    /// Single-pass `(source, [skill, agent, command, rule, prompt, doc])` counts for fast catalog overview.
+    pub fn source_kind_counts(&self) -> Vec<(String, [usize; 6])> {
+        let mut map: std::collections::BTreeMap<&str, [usize; 6]> = std::collections::BTreeMap::new();
+        for d in &self.docs {
+            let entry = map.entry(d.source.as_str()).or_insert([0; 6]);
+            let ki = match d.kind {
+                DocKind::Skill => 0,
+                DocKind::Agent => 1,
+                DocKind::Command => 2,
+                DocKind::Rule => 3,
+                DocKind::Prompt => 4,
+                DocKind::Doc => 5,
+            };
+            entry[ki] += 1;
+        }
+        map.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
     /// Alphabetical catalog browse by optional source and/or kind, with optional deduplication.
     pub fn catalog(
         &self,
@@ -2113,11 +2412,15 @@ impl SkillIndex {
     }
 
     fn fuzzy(&self, q: &str, k: usize) -> Vec<(u32, usize)> {
+        let ql = q.chars().count();
+        if ql < 2 || ql > MAX_FUZZY_TERM_LEN {
+            return Vec::new();
+        }
         let m = Myers::new(q);
-        let ql = m.p.len();
         let qm = char_mask(q);
         let mut out = Vec::new();
-        for ids in self
+        let mut checks = 0usize;
+        'outer: for ids in self
             .by_len
             .iter()
             .take(ql + k + 1)
@@ -2126,6 +2429,10 @@ impl SkillIndex {
             for &(id, wm) in ids {
                 if (qm & !wm).count_ones() as usize > k || (wm & !qm).count_ones() as usize > k {
                     continue;
+                }
+                checks += 1;
+                if checks > MAX_FUZZY_CANDIDATE_CHECKS {
+                    break 'outer;
                 }
                 let d = m.dist(&self.terms[id as usize]);
                 if d <= k {
@@ -2137,7 +2444,7 @@ impl SkillIndex {
     }
 
     fn expand(&self, t: &TermQ) -> Vec<(u32, f32)> {
-        match t.mode {
+        let mut out = match t.mode {
             Mode::Exact => self
                 .lookup(&t.text)
                 .map(|id| vec![(id, 1.0)])
@@ -2162,7 +2469,17 @@ impl SkillIndex {
                     .map(|(id, d)| (id, 1.0 / (1.0 + d as f32)))
                     .collect()
             }
+        };
+        if !t.alts.is_empty() {
+            for (alt, w) in &t.alts {
+                if let Some(id) = self.lookup(alt) {
+                    if !out.iter().any(|&(eid, _)| eid == id) {
+                        out.push((id, *w));
+                    }
+                }
+            }
         }
+        out
     }
 
     fn term_bits(&self, exp: &[(u32, f32)], mask: u8) -> Bits {
@@ -2322,10 +2639,19 @@ impl SkillIndex {
                 p.re.is_match(s)
             }
         };
+        let boff = self.body_start[d as usize].0 as usize;
+        let body_match = if (p.mask & 24) == 8 {
+            body_lines_with_heading_flag(&x.body[boff..])
+                .any(|(_, l, is_h)| is_h && check(l))
+        } else if (p.mask & 24) == 24 {
+            check(&x.body[boff..])
+        } else {
+            (p.mask & 24) != 0 && check(&x.body)
+        };
         ((p.mask & 1) != 0 && check(&x.name))
             || ((p.mask & 2) != 0 && check(&x.description))
             || ((p.mask & 4) != 0 && x.tags.iter().any(|t| check(t)))
-            || ((p.mask & 24) != 0 && check(&x.body))
+            || body_match
     }
 
     fn score_into_scratch(
@@ -2516,9 +2842,25 @@ impl SkillIndex {
         );
         let (mut sort, mut dedup) = (None, true);
         let mut raw_name_parts: Vec<String> = Vec::new();
+        let mut raw_query_words: Vec<String> = Vec::new();
         let mut bad_sources: Vec<String> = Vec::new();
+        let mut fuzzy_count = 0usize;
 
-        for Raw { occur, field, val } in lex(query) {
+        // Guard query size to prevent CPU/memory DoS on huge pasted text.
+        let safe_query: &str = if query.len() > MAX_QUERY_BYTES {
+            let cut = query
+                .char_indices()
+                .take_while(|(i, _)| *i < MAX_QUERY_BYTES)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            notes.push(format!("query clipped to {MAX_QUERY_BYTES} bytes"));
+            &query[..cut]
+        } else {
+            query
+        };
+
+        for Raw { occur, field, val } in lex(safe_query) {
             let text = match &val {
                 Val::Word(s) | Val::Phrase(s) | Val::Re(s, _) => s.clone(),
             };
@@ -2538,15 +2880,36 @@ impl SkillIndex {
                             .map(|i| (SortKey::Metric(i), false)),
                     };
                     match key {
-                        Some((k, d)) => sort = Some((k, d ^ flip)),
+                        Some((k, d)) => sort = Some((k, d ^ flip ^ neg)),
                         None => notes.push(format!("unknown sort '{text}' ignored")),
                     }
                 }
                 Some("dedup") => {
-                    dedup = !matches!(
+                    let want = !matches!(
                         text.to_ascii_lowercase().as_str(),
                         "off" | "no" | "false" | "0"
-                    )
+                    );
+                    dedup = if neg { !want } else { want };
+                }
+                Some("mode") => {
+                    if let Some(mterms) = cognitive_mode_terms(&text) {
+                        for &mt in mterms {
+                            if terms.len() < MAX_QUERY_CLAUSES {
+                                terms.push(TermQ {
+                                    occur: Occur::Should,
+                                    text: mt.to_string(),
+                                    mode: Mode::Exact,
+                                    mask: ALLF,
+                                    alts: Vec::new(),
+                                });
+                            }
+                        }
+                        filt.push(format!("mode={}", text.to_ascii_lowercase()));
+                    } else {
+                        notes.push(format!(
+                            "unknown mode '{text}' (valid: analytical, spatial, adversarial, strategic, eq, builder, epistemic)"
+                        ));
+                    }
                 }
                 Some("kind") => {
                     let mut ks: Vec<DocKind> = Vec::new();
@@ -2558,12 +2921,16 @@ impl SkillIndex {
                             )),
                         }
                     }
-                    apply_filter(
-                        &mut filter,
-                        self.bits_where(|d| ks.contains(&d.kind)),
-                        neg,
-                    );
-                    filt.push(format!("{}kind={text}", if neg { "-" } else { "" }));
+                    if ks.is_empty() && neg {
+                        notes.push(format!("ignored negated unknown kind '{text}'"));
+                    } else {
+                        apply_filter(
+                            &mut filter,
+                            self.bits_where(|d| ks.contains(&d.kind)),
+                            neg,
+                        );
+                        filt.push(format!("{}kind={text}", if neg { "-" } else { "" }));
+                    }
                 }
                 Some("source") => {
                     let ss: Vec<&str> = text
@@ -2571,6 +2938,7 @@ impl SkillIndex {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .collect();
+                    let mut valid_any = false;
                     for &s in &ss {
                         let sl = s.to_ascii_lowercase();
                         if !self.known_sources.is_empty() && !self.known_sources.contains(&sl) {
@@ -2579,17 +2947,23 @@ impl SkillIndex {
                                 self.known_sources.join(", ")
                             ));
                             bad_sources.push(sl);
+                        } else {
+                            valid_any = true;
                         }
                     }
-                    apply_filter(
-                        &mut filter,
-                        self.bits_where(|d| ss.iter().any(|s| s.eq_ignore_ascii_case(&d.source))),
-                        neg,
-                    );
-                    filt.push(format!("{}source={text}", if neg { "-" } else { "" }));
+                    if !valid_any && neg && !self.known_sources.is_empty() {
+                        notes.push(format!("ignored negated unknown source '{text}'"));
+                    } else {
+                        apply_filter(
+                            &mut filter,
+                            self.bits_where(|d| ss.iter().any(|s| s.eq_ignore_ascii_case(&d.source))),
+                            neg,
+                        );
+                        filt.push(format!("{}source={text}", if neg { "-" } else { "" }));
+                    }
                 }
                 Some("path") => match val {
-                    Val::Re(p, ci) => match RegexBuilder::new(&p).case_insensitive(ci).build() {
+                    Val::Re(p, ci) => match compile_bounded_regex(&p, ci, false) {
                         Ok(re) => {
                             apply_filter(
                                 &mut filter,
@@ -2606,20 +2980,36 @@ impl SkillIndex {
                             notes.push(format!(
                                 "invalid path regex /{p}/ ({e}): treated as substring"
                             ));
+                            let pb = p.as_bytes();
+                            let p_ascii = p.is_ascii();
                             let low = p.to_lowercase();
                             apply_filter(
                                 &mut filter,
-                                self.bits_where(|d| d.path.to_lowercase().contains(&low)),
+                                self.bits_where(|d| {
+                                    if p_ascii && d.path.is_ascii() {
+                                        ascii_contains_ci(d.path.as_bytes(), pb)
+                                    } else {
+                                        d.path.to_lowercase().contains(&low)
+                                    }
+                                }),
                                 neg,
                             );
                             filt.push(format!("{}path~{p}", if neg { "-" } else { "" }));
                         }
                     },
                     _ => {
-                        let p = text.to_lowercase();
+                        let tb = text.as_bytes();
+                        let t_ascii = text.is_ascii();
+                        let low = text.to_lowercase();
                         apply_filter(
                             &mut filter,
-                            self.bits_where(|d| d.path.to_lowercase().contains(&p)),
+                            self.bits_where(|d| {
+                                if t_ascii && d.path.is_ascii() {
+                                    ascii_contains_ci(d.path.as_bytes(), tb)
+                                } else {
+                                    d.path.to_lowercase().contains(&low)
+                                }
+                            }),
                             neg,
                         );
                         filt.push(format!("{}path~{text}", if neg { "-" } else { "" }));
@@ -2627,6 +3017,9 @@ impl SkillIndex {
                 },
                 Some(m @ ("lines" | "chars" | "words" | "tokens")) => match parse_range(&text) {
                     Some((lo, hi)) => {
+                        if lo > hi {
+                            notes.push(format!("inverted range {m}:{text} (lo > hi)"));
+                        }
                         let mi = METRICS.iter().position(|x| *x == m).unwrap_or(0);
                         apply_filter(&mut filter, self.range_bits(mi, lo, hi), neg);
                         filt.push(format!("{}{m}:{text}", if neg { "-" } else { "" }));
@@ -2635,21 +3028,39 @@ impl SkillIndex {
                 },
                 Some(f) => {
                     let mask = match f {
-                        "name" => 1,
+                        "name" | "title" => 1,
                         "desc" | "description" => 2,
                         "tag" | "tags" => 4,
+                        "heading" | "headings" => 8,
                         _ => 8 | 16,
                     };
                     if mask == 1 && !neg {
                         raw_name_parts.push(text.clone());
                     }
                     match val {
-                        Val::Word(w) => word_terms(&w, occur, mask, &mut terms),
+                        Val::Word(w) => {
+                            if !neg {
+                                raw_query_words.push(w.to_lowercase());
+                            }
+                            if terms.len() < MAX_QUERY_CLAUSES {
+                                let before = terms.len();
+                                word_terms(&w, occur, mask, &mut terms);
+                                for t in &mut terms[before..] {
+                                    if matches!(t.mode, Mode::Fuzzy(_)) {
+                                        fuzzy_count += 1;
+                                        if fuzzy_count > MAX_FUZZY_CLAUSES {
+                                            t.mode = Mode::Exact;
+                                            notes.push("extra fuzzy terms downgraded to exact".into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Val::Phrase(p) | Val::Re(p, _) if p.trim().is_empty() => {}
-                        Val::Phrase(p) => {
+                        Val::Phrase(p) if pats.len() < MAX_PATTERN_CLAUSES => {
                             self.add_pat(&p, None, occur, mask, &mut pats, &mut terms, &mut notes)
                         }
-                        Val::Re(p, ci) => self.add_pat(
+                        Val::Re(p, ci) if pats.len() < MAX_PATTERN_CLAUSES => self.add_pat(
                             &p,
                             Some(ci),
                             occur,
@@ -2658,20 +3069,34 @@ impl SkillIndex {
                             &mut terms,
                             &mut notes,
                         ),
+                        _ => notes.push("pattern limit reached; extra patterns skipped".into()),
                     }
                 }
                 None => match val {
                     Val::Word(w) => {
                         if !neg && !w.ends_with('*') && !w.contains('~') {
                             raw_name_parts.push(w.clone());
+                            raw_query_words.push(w.to_lowercase());
                         }
-                        word_terms(&w, occur, ALLF, &mut terms);
+                        if terms.len() < MAX_QUERY_CLAUSES {
+                            let before = terms.len();
+                            word_terms(&w, occur, ALLF, &mut terms);
+                            for t in &mut terms[before..] {
+                                if matches!(t.mode, Mode::Fuzzy(_)) {
+                                    fuzzy_count += 1;
+                                    if fuzzy_count > MAX_FUZZY_CLAUSES {
+                                        t.mode = Mode::Exact;
+                                        notes.push("extra fuzzy terms downgraded to exact".into());
+                                    }
+                                }
+                            }
+                        }
                     }
                     Val::Phrase(p) | Val::Re(p, _) if p.trim().is_empty() => {}
-                    Val::Phrase(p) => {
+                    Val::Phrase(p) if pats.len() < MAX_PATTERN_CLAUSES => {
                         self.add_pat(&p, None, occur, ALLF, &mut pats, &mut terms, &mut notes)
                     }
-                    Val::Re(p, ci) => self.add_pat(
+                    Val::Re(p, ci) if pats.len() < MAX_PATTERN_CLAUSES => self.add_pat(
                         &p,
                         Some(ci),
                         occur,
@@ -2680,9 +3105,11 @@ impl SkillIndex {
                         &mut terms,
                         &mut notes,
                     ),
+                    _ => notes.push("pattern limit reached; extra patterns skipped".into()),
                 },
             }
         }
+        terms.truncate(MAX_QUERY_CLAUSES);
 
         let exps: Vec<Vec<(u32, f32)>> = terms.iter().map(|t| self.expand(t)).collect();
         for (t, e) in terms
@@ -2752,6 +3179,7 @@ impl SkillIndex {
         let mut needles: Vec<&str> = clauses
             .iter()
             .flat_map(|c| c.1.iter().map(|&(id, _)| self.terms[id as usize].as_str()))
+            .chain(raw_query_words.iter().filter(|w| w.chars().count() >= 3).map(String::as_str))
             .collect();
         needles.sort_unstable();
         needles.dedup();
@@ -2776,15 +3204,17 @@ impl SkillIndex {
             let (blk_last, blk_max_q) = self.combined.blocks(tid);
             let mut heap = BinaryHeap::with_capacity(limit + 1);
             let mut min_score = 0.0f32;
+            const MAX_CANON_MULT: f32 = 1.0 + 255.0 * 0.0012;
             for (bi, _) in blk_last.iter().enumerate() {
-                let bmax = blk_max_q[bi] as f32 * scale; // kind_prior <= 1.0
+                let bmax = blk_max_q[bi] as f32 * scale * MAX_CANON_MULT; // conservative upper bound incl. kind_prior <= 1.0 & canonical_rank <= 255
                 if heap.len() == limit && bmax < min_score {
                     continue;
                 }
                 let start = bi * BLK_SIZE;
                 let end = ((bi + 1) * BLK_SIZE).min(total);
                 for (&d, &q) in ds[start..end].iter().zip(&qs[start..end]) {
-                    let sc = q as f32 * scale * self.kind_prior[d as usize];
+                    let canon_mult = 1.0 + (self.canonical_rank[d as usize] as f32) * 0.0012;
+                    let sc = q as f32 * scale * self.kind_prior[d as usize] * canon_mult;
                     let item = (
                         (
                             sc.max(0.0).to_bits() as u64,
@@ -2823,7 +3253,12 @@ impl SkillIndex {
                         lines: self.cols[0][du],
                         chars: self.cols[1][du],
                         words: self.cols[2][du],
-                        snippets: self.snippets(du, &needles, &must_pats),
+                        snippets: self.snippets(
+                            du,
+                            &needles,
+                            &must_pats,
+                            terms.iter().any(|t| (t.mask & 24) == 8),
+                        ),
                         duplicates: 0,
                     }
                 })
@@ -2860,7 +3295,9 @@ impl SkillIndex {
                     let k = clauses.len() as f32;
                     for idx in 0..sc.touched.len() {
                         let du = sc.touched[idx] as usize;
-                        sc.score[du] *= (sc.hits[du] as f32 / k) * self.kind_prior[du];
+                        // Gentle continuous canonical prior (+0..+12% for canonical Superpowers/Anthropic/official docs)
+                        let canon_mult = 1.0 + (self.canonical_rank[du] as f32) * 0.0012;
+                        sc.score[du] *= (sc.hits[du] as f32 / k) * self.kind_prior[du] * canon_mult;
                     }
                     for &d in boost_docs {
                         let du = d as usize;
@@ -3039,7 +3476,12 @@ impl SkillIndex {
                     lines: self.cols[0][du],
                     chars: self.cols[1][du],
                     words: self.cols[2][du],
-                    snippets: self.snippets(du, &needles, &must_pats),
+                    snippets: self.snippets(
+                        du,
+                        &needles,
+                        &must_pats,
+                        terms.iter().any(|t| (t.mask & 24) == 8),
+                    ),
                     duplicates: dups,
                 }
             })
@@ -3064,25 +3506,32 @@ impl SkillIndex {
         hits_len: usize,
     ) -> Vec<String> {
         let mut suggestions: Vec<(usize, Reverse<u32>, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         if hits_len < 3 {
+            let mut oov_checked = 0usize;
             for (t, exp) in terms.iter().zip(exps) {
+                if oov_checked >= 4 {
+                    break;
+                }
                 if t.occur != Occur::Not
                     && t.mode == Mode::Exact
+                    && t.text.chars().count() >= 3
                     && (exp.is_empty() || (exp.len() == 1 && self.df[exp[0].0 as usize] <= 1))
                 {
+                    oov_checked += 1;
                     for (id, dist) in self.fuzzy(&t.text, 2) {
                         let s = &self.terms[id as usize];
-                        if *s != t.text && !suggestions.iter().any(|x| x.2 == *s) {
+                        if *s != t.text && seen.insert(s.clone()) {
                             suggestions.push((dist, Reverse(self.df[id as usize]), s.clone()));
                         }
                     }
                 }
             }
-            for bs in bad_sources {
+            for bs in bad_sources.iter().take(4) {
                 let m = Myers::new(bs);
                 for ks in &self.known_sources {
                     let dist = m.dist(ks);
-                    if dist <= 4 && !suggestions.iter().any(|x| x.2 == *ks) {
+                    if dist <= 4 && seen.insert(ks.clone()) {
                         suggestions.push((dist, Reverse(u32::MAX), ks.clone()));
                     }
                 }
@@ -3191,6 +3640,7 @@ impl SkillIndex {
                     text: t.into(),
                     mode: Mode::Exact,
                     mask,
+                    alts: Vec::new(),
                 })
             });
         }
@@ -3206,26 +3656,47 @@ impl SkillIndex {
     }
 
     /// Up to 3 body lines (skipping YAML frontmatter): phrase/regex matches if any, else lines
-    /// containing a query term. Falls back to all lines if matches exist only in frontmatter.
-    fn snippets(&self, d: usize, needles: &[&str], pats: &[&PatQ]) -> Vec<(u32, String)> {
+    /// containing a query term. When heading-scoped patterns or terms are active, prioritizes
+    /// fence-aware Markdown heading lines so cards cite the heading that matched.
+    fn snippets(&self, d: usize, needles: &[&str], pats: &[&PatQ], heading_term: bool) -> Vec<(u32, String)> {
         let body = &self.docs[d].body;
-        let skip = self.body_start[d].1 as usize;
-        let pick = |start_line: usize, f: &dyn Fn(&str) -> bool| -> Vec<(u32, String)> {
+        let (boff, skip) = (self.body_start[d].0 as usize, self.body_start[d].1 as usize);
+        let pick_headings = |f: &dyn Fn(&str) -> bool| -> Vec<(u32, String)> {
+            body_lines_with_heading_flag(&body[boff..])
+                .filter(|(_, l, is_h)| *is_h && !l.trim().is_empty() && f(l))
+                .take(3)
+                .map(|(rel_idx, l, _)| ((skip + rel_idx) as u32 + 1, clip(l)))
+                .collect()
+        };
+        let pick_range = |start_line: usize, end_line: Option<usize>, f: &dyn Fn(&str) -> bool| -> Vec<(u32, String)> {
+            let take_n = end_line.map_or(usize::MAX, |e| e.saturating_sub(start_line));
             body.lines()
                 .enumerate()
                 .skip(start_line)
+                .take(take_n)
                 .filter(|(_, l)| !l.trim().is_empty() && f(l))
                 .take(3)
                 .map(|(i, l)| (i as u32 + 1, clip(l)))
                 .collect()
         };
         if !pats.is_empty() {
-            let out = pick(skip, &|l| pats.iter().any(|p| p.re.is_match(l)));
+            let heading_pats: Vec<&PatQ> = pats
+                .iter()
+                .copied()
+                .filter(|p| (p.mask & 24) == 8)
+                .collect();
+            if !heading_pats.is_empty() {
+                let h_out = pick_headings(&|l| heading_pats.iter().any(|p| p.re.is_match(l)));
+                if !h_out.is_empty() {
+                    return h_out;
+                }
+            }
+            let out = pick_range(skip, None, &|l| pats.iter().any(|p| p.re.is_match(l)));
             if !out.is_empty() {
                 return out;
             }
             if skip > 0 {
-                let fb = pick(0, &|l| pats.iter().any(|p| p.re.is_match(l)));
+                let fb = pick_range(0, Some(skip), &|l| pats.iter().any(|p| p.re.is_match(l)));
                 if !fb.is_empty() {
                     return fb;
                 }
@@ -3238,13 +3709,78 @@ impl SkillIndex {
             let low = l.to_lowercase();
             needles.iter().any(|n| low.contains(n))
         };
-        let out = pick(skip, &match_needles);
+        if heading_term {
+            let h_out = pick_headings(&match_needles);
+            if !h_out.is_empty() {
+                return h_out;
+            }
+        }
+        let out = pick_range(skip, None, &match_needles);
         if !out.is_empty() || skip == 0 {
             out
         } else {
-            pick(0, &match_needles)
+            pick_range(0, Some(skip), &match_needles)
         }
     }
+}
+
+/// Fence-aware Markdown body line iterator yielding `(0_based_rel_line, line, is_atx_heading)`.
+/// Excludes `#` comments inside fenced code blocks (```` ``` ```` / `~~~`) and ignores fence
+/// delimiters inside HTML comments (`<!-- ... -->`) so both the word indexer and `heading:`
+/// phrase/regex/snippet matchers share one exact heading definition.
+fn body_lines_with_heading_flag<'a>(body: &'a str) -> impl Iterator<Item = (usize, &'a str, bool)> {
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut in_html_comment = false;
+    body.lines().enumerate().map(move |(idx, line)| {
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        let after = &line[lead..];
+        if let Some((fc, flen)) = in_fence {
+            if lead <= 3 {
+                let close_len = after.bytes().take_while(|&b| b == fc).count();
+                if close_len >= flen && after[close_len..].trim().is_empty() {
+                    in_fence = None;
+                }
+            }
+            return (idx, line, false);
+        }
+        if in_html_comment {
+            if after.contains("-->") {
+                in_html_comment = false;
+            }
+            return (idx, line, false);
+        }
+        if let Some(comment_pos) = after.find("<!--") {
+            let before = after[..comment_pos].trim();
+            let rest = &after[comment_pos + 4..];
+            if before.is_empty() {
+                if !rest.contains("-->") {
+                    in_html_comment = true;
+                }
+                return (idx, line, false);
+            }
+        }
+        if lead <= 3 {
+            let first = after.as_bytes().first().copied();
+            if matches!(first, Some(b'`') | Some(b'~')) {
+                let fc = first.unwrap();
+                let flen = after.bytes().take_while(|&b| b == fc).count();
+                let info = after[flen..].trim();
+                if flen >= 3 && (fc == b'~' || !info.contains('`')) {
+                    in_fence = Some((fc, flen));
+                    return (idx, line, false);
+                }
+            }
+        }
+        let is_heading = lead <= 3 && {
+            let hashes = after.bytes().take_while(|&b| b == b'#').count();
+            (1..=6).contains(&hashes)
+                && after
+                    .as_bytes()
+                    .get(hashes)
+                    .is_none_or(|&b| b == b' ' || b == b'\t')
+        };
+        (idx, line, is_heading)
+    })
 }
 
 #[cfg(test)]
@@ -3925,5 +4461,188 @@ mod tests {
         let avg = t.elapsed().as_secs_f64() * 1000.0 / qs.len() as f64;
         println!("queries: {} avg {avg:.3} ms (total hits {total})", qs.len());
         assert!(avg < 50.0, "avg {avg} ms");
+    }
+
+    #[test]
+    fn skillhub_v2_stemmer_camelcase_multilingual_iq_eq_security_and_dos() {
+        // 1. Stemmer undoubling & silent-e unification
+        assert_eq!(toks("debugging debugged debug", false), ["debug", "debug", "debug"]);
+        assert_eq!(toks("planning planned plan", false), ["plan", "plan", "plan"]);
+        assert_eq!(toks("mapping mapped map", false), ["map", "map", "map"]);
+        assert_eq!(toks("caching cached cache", false), ["cache", "cache", "cache"]);
+        assert_eq!(toks("writing write", false), ["write", "write"]);
+
+        // 2. Tech symbols, CamelCase & multilingual Persian/Arabic normalization
+        assert!(toks("C++ C# F#", false).contains(&"cpp".to_string()));
+        assert!(toks("C++ C# F#", false).contains(&"csharp".to_string()));
+        assert!(toks("C++ C# F#", false).contains(&"fsharp".to_string()));
+        assert_eq!(toks("برنامه‌نویسی", true), toks("برنامه\u{200C}نويسي", true));
+        assert_eq!(toks("مُدیر کِتاب ۱۲۳", false), toks("مدیر کتاب 123", false));
+
+        let docs = vec![
+            mk(
+                "superpowers:skills/systematic-debugging/SKILL.md",
+                "superpowers",
+                DocKind::Skill,
+                "systematic-debugging",
+                "Root cause diagnosis and bug tracing workflow.",
+                &["debug", "rca"],
+                "## Phase 1\nTrace root cause before patching any bug.\n",
+            ),
+            mk(
+                "community:docs/generic-debug.md",
+                "community",
+                DocKind::Doc,
+                "generic-debug-notes",
+                "Random notes mentioning debug.",
+                &[],
+                "Just a brief debug note.\n",
+            ),
+            mk(
+                "ecc:skills/oauth-ts-grpc/SKILL.md",
+                "ecc",
+                DocKind::Skill,
+                "oauth-typescript-grpc",
+                "OAuth2 authentication, TypeScript, gRPC, mTLS, Node.js, CI/CD, and C++ guide.",
+                &["security", "oauth2", "typescript"],
+                "## Auth\nSecure OAuth2 with mTLS over gRPC in TypeScript and Node.js pipelines (CI/CD, C++).\n",
+            ),
+            mk(
+                "anthropic-skills:skills/discernment-nudge/SKILL.md",
+                "anthropic-skills",
+                DocKind::Skill,
+                "discernment-nudge",
+                "Behavioral tone calibration, anti-sycophancy, and prompt reflection.",
+                &["eq", "prompt", "tone"],
+                "## Behavioral Guard\nCalibrate emotional tone and prevent sycophantic agreement.\n",
+            ),
+            mk(
+                "mattpocock-skills:skills/domain-modeling/SKILL.md",
+                "mattpocock-skills",
+                DocKind::Skill,
+                "domain-modeling",
+                "Architecture, dependency graph, and system design.",
+                &["architecture", "graph"],
+                "## Architecture\nMap boundaries and dependency graphs cleanly.\n",
+            ),
+        ];
+        let ix = SkillIndex::build(docs);
+
+        // Canonical Superpowers skill ranks #1 for "debugging" (formerly broken by debugg stem!)
+        let dbg = ix.search("debugging", 5);
+        assert_eq!(
+            dbg.hits.first().map(|h| h.name.as_str()),
+            Some("systematic-debugging"),
+            "debugging must rank canonical systematic-debugging #1: {:?}",
+            names(&dbg)
+        );
+
+        // CamelCase & tech symbol queries all hit
+        for q in ["OAuth", "OAuth2", "TypeScript", "gRPC", "mTLS", "Node.js", "CI/CD", "C++"] {
+            let r = ix.search(q, 5);
+            assert!(
+                r.hits.iter().any(|h| h.name == "oauth-typescript-grpc"),
+                "query {q:?} failed to match oauth-typescript-grpc: {:?}",
+                names(&r)
+            );
+        }
+
+        // Persian conceptual search -> English skills
+        let fa_dbg = ix.search("دیباگ", 5);
+        assert!(fa_dbg.hits.iter().any(|h| h.name == "systematic-debugging"));
+        let fa_arch = ix.search("معماری", 5);
+        assert!(fa_arch.hits.iter().any(|h| h.name == "domain-modeling"));
+
+        // Cognitive-mode facet routing (`mode:`)
+        let eq_r = ix.search("mode:eq", 5);
+        assert!(eq_r.hits.iter().any(|h| h.name == "discernment-nudge"));
+        let sp_r = ix.search("mode:spatial", 5);
+        assert!(sp_r.hits.iter().any(|h| h.name == "domain-modeling"));
+        let adv_r = ix.search("mode:adversarial", 5);
+        assert!(adv_r.hits.iter().any(|h| h.name == "oauth-typescript-grpc"));
+
+        // Heading & title field scopes (incl. heading:"phrase" matching headings ONLY, not prose)
+        let hd = ix.search("heading:Architecture", 5);
+        assert!(hd.hits.iter().any(|h| h.name == "domain-modeling"));
+        let hd_phrase_ok = ix.search("heading:\"Architecture\"", 5);
+        assert!(hd_phrase_ok.hits.iter().any(|h| h.name == "domain-modeling"));
+        let hd_prose_only = ix.search("heading:\"Map boundaries\"", 5);
+        assert!(hd_prose_only.hits.is_empty(), "heading phrase must NOT match body prose");
+        let tt = ix.search("title:discernment", 5);
+        assert!(tt.hits.iter().any(|h| h.name == "discernment-nudge"));
+
+        // Required/excluded compound filters (+Node.js / -Node.js) must NOT match generic single part `node`
+        let must_nodejs = ix.search("+Node.js", 5);
+        assert!(must_nodejs.hits.iter().any(|h| h.name == "oauth-typescript-grpc"));
+        assert!(!must_nodejs.hits.iter().any(|h| h.name == "generic-debug-notes"));
+
+        // Block-Max vs regular scoring parity (with vs without dedup:off)
+        let sc1 = ix.search("boundaries", 5).hits[0].score;
+        let sc2 = ix.search("boundaries dedup:off", 5).hits[0].score;
+        assert!((sc1 - sc2).abs() < 1e-4, "Block-Max score {sc2} must match regular score {sc1}");
+
+        // Unicode path + uppercase ASCII needle
+        let uni_ix = SkillIndex::build(vec![DocInput {
+            id: "fa:راهنما/API.md".into(),
+            source: "fa".into(),
+            kind: DocKind::Doc,
+            name: "api-fa".into(),
+            description: "Persian API guide".into(),
+            path: "/repo/راهنما/API.md".into(),
+            tags: vec![],
+            body: "# Guide\nAPI body\n".into(),
+        }]);
+        assert_eq!(uni_ix.search("path:API", 5).hits.len(), 1);
+
+        // Security/DoS & parser edge cases
+        let neg_bogus = ix.search("-kind:bogus", 10);
+        assert!(neg_bogus.plan.contains("ignored negated unknown kind"));
+        let inv = ix.search("lines:300..50", 10);
+        assert!(inv.plan.contains("inverted range"));
+        let giant_oov = (0..120).map(|i| format!("oovtoken{i}xyz")).collect::<Vec<_>>().join(" ");
+        let t_dos = Instant::now();
+        let r_dos = ix.search(&giant_oov, 5);
+        assert!(t_dos.elapsed().as_millis() < 500, "OOV DoS took too long");
+        assert!(r_dos.hits.is_empty());
+        let huge_q = "a ".repeat(3000);
+        let r_huge = ix.search(&huge_q, 5);
+        assert!(r_huge.plan.contains("clipped"));
+
+        // Single-pass source_kind_counts
+        let counts = ix.source_kind_counts();
+        let sp_cnt = counts.iter().find(|(s, _)| s == "superpowers").unwrap().1;
+        assert_eq!(sp_cnt[0], 1);
+
+        // Fence-aware heading extraction + heading-scoped snippet prioritization
+        let head_ix = SkillIndex::build(vec![
+            DocInput {
+                id: "t:fenced-comment".into(),
+                source: "t".into(),
+                kind: DocKind::Doc,
+                name: "fenced-comment".into(),
+                description: "Shell comment inside fence".into(),
+                path: "/repo/fenced.md".into(),
+                tags: vec![],
+                body: "# Intro\n```bash\n# Architecture notes\necho hi\n```\n".into(),
+            },
+            DocInput {
+                id: "t:real-heading".into(),
+                source: "t".into(),
+                kind: DocKind::Doc,
+                name: "real-heading".into(),
+                description: "Real heading after 3 prose lines".into(),
+                path: "/repo/real.md".into(),
+                tags: vec![],
+                body: "# Intro\nArchitecture notes line 1\nArchitecture notes line 2\nArchitecture notes line 3\n## Architecture notes\nDetails.\n".into(),
+            },
+        ]);
+        let hres = head_ix.search("heading:\"Architecture notes\"", 5);
+        assert_eq!(hres.hits.len(), 1, "fenced # comment must NOT match heading:");
+        assert_eq!(hres.hits[0].id, "t:real-heading");
+        assert!(
+            hres.hits[0].snippets.iter().any(|(_, s)| s.starts_with("## Architecture notes")),
+            "heading search snippet must cite the matching heading: {:?}",
+            hres.hits[0].snippets
+        );
     }
 }
