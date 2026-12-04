@@ -360,9 +360,9 @@ pub async fn run_execute_code(
         }
     });
 
-    // When running inside bubblewrap, bind the ephemeral rpc_dir into `/run/agy-rpc` so the
-    // sandboxed Python process can import `agy_tools` and connect ONLY to its own RPC socket.
-    let use_sandbox = !req.allow_root;
+    // When running inside bubblewrap (non-root OR network-isolated), bind the ephemeral rpc_dir
+    // into `/run/agy-rpc` so Python can import `agy_tools` and connect ONLY to its own RPC socket.
+    let use_sandbox = !req.allow_root || !req.allow_network;
     let (py_dir_in_proc, sock_in_proc, script_in_proc) = if use_sandbox {
         (
             PathBuf::from("/run/agy-rpc"),
@@ -390,8 +390,9 @@ pub async fn run_execute_code(
         req.cwd.to_path_buf(),
         req.workspace_root.to_path_buf(),
         timeout_secs,
-        req.allow_root,
+        req.allow_root && req.allow_network,
     );
+    exec_opts.force_sandbox = use_sandbox;
     exec_opts.allow_network = req.allow_network;
     exec_opts.head_bytes = CODE_EXEC_HEAD_BYTES;
     exec_opts.tail_bytes = CODE_EXEC_TAIL_BYTES;

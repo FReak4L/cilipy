@@ -21,7 +21,7 @@ use std::sync::Arc;
 use agy_ext::mcp_client::{global_mcp_pool, is_readonly_mcp_tool, list_stdio_mcp_tools};
 use agy_ext::mcp_config::{get_mcp_server_raw, list_mcp_servers_raw, McpServerRaw};
 use agy_ext::openhands_mcp::{
-    handle_mcp_request_with_privileges as handle_openhands_rpc_with_privileges,
+    handle_mcp_request_with_caller as handle_openhands_rpc_with_caller,
     openhands_mcp_tools_schema, OpenHandsMcpContext,
 };
 use serde_json::{json, Value};
@@ -371,9 +371,15 @@ async fn call_openhands_inproc(
             "arguments": args
         }
     });
-    let resp = handle_openhands_rpc_with_privileges(&rpc, &env.openhands_ctx, principal.allow_root_access)
-        .await
-        .ok_or_else(|| "OpenHands returned empty response".to_string())?;
+    let caller_tag = format!("mcp:{}", principal.principal_id);
+    let resp = handle_openhands_rpc_with_caller(
+        &rpc,
+        &env.openhands_ctx,
+        principal.allow_root_access,
+        Some(&caller_tag),
+    )
+    .await
+    .ok_or_else(|| "OpenHands returned empty response".to_string())?;
     if let Some(err) = resp.get("error") {
         return Err(err.to_string());
     }
