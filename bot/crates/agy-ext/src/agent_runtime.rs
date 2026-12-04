@@ -151,6 +151,14 @@ const NON_ROOT_ALLOWED_MCPS: &[&str] = &[
     "graphify",
 ];
 
+/// Returns `true` when an upstream MCP server/tool pair may be invoked without `root_access`.
+pub fn is_non_root_allowed_mcp(server_name: &str, tool_name: &str) -> bool {
+    let srv = server_name.trim().to_ascii_lowercase();
+    let tool = tool_name.trim().to_ascii_lowercase();
+    NON_ROOT_ALLOWED_MCPS.contains(&srv.as_str())
+        && !(srv == "skills-catalog" && tool == "install_skill")
+}
+
 /// Boxed future returning `(chat_completions_url, extra_headers)`.
 pub type RequestAuthFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(String, Vec<(String, String)>)>> + Send + 'a>>;
@@ -2116,9 +2124,9 @@ pub(crate) async fn invoke_configured_mcp(
     timeout_secs: f64,
     allow_root: bool,
 ) -> String {
-    if !allow_root && !NON_ROOT_ALLOWED_MCPS.contains(&server_name) {
+    if !allow_root && !is_non_root_allowed_mcp(server_name, tool_name) {
         return format!(
-            "Permission denied: calling MCP server '{server_name}' requires root_access."
+            "Permission denied: calling MCP tool '{server_name}:{tool_name}' requires root_access."
         );
     }
     let srv_opt = match get_mcp_server_raw(mcp_config_path, server_name) {
@@ -4221,12 +4229,18 @@ async fn execute_core_agent_tool(
         }
 
         "verify_project" => {
+            if !cfg.can_exec() {
+                return "[status: error] Permission denied: verify_project requires sandbox_exec or root_access.".to_string();
+            }
             let raw_dir = args.get("project_dir").and_then(Value::as_str).unwrap_or("");
             let project_dir = match resolve_tool_path(raw_dir, &cfg.cwd, &cfg.workspace_root, cfg.allow_root, true) {
                 Ok(p) => p,
                 Err(e) => return format!("[status: error] {e}"),
             };
             let mut opts = crate::code_to_md::VerifyOptions::new(project_dir);
+            opts.allow_root = cfg.allow_root;
+            opts.workspace_root = Some(cfg.workspace_root.clone());
+            opts.tainted = state.is_tainted();
             if let Some(arr) = arg_array(args, "commands") {
                 opts.commands = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
             }

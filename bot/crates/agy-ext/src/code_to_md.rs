@@ -1151,11 +1151,75 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
     results
 }
 
-async fn atomic_write_unpack(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+fn resolve_prospective_path(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed resolving current dir: {e}"))?
+            .join(path)
+    };
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    let mut cur = norm.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    if cur.exists() {
+        let mut base = std::fs::canonicalize(cur)
+            .map_err(|e| format!("failed canonicalizing ancestor {}: {e}", cur.display()))?;
+        for part in tail.into_iter().rev() {
+            base.push(part);
+        }
+        return Ok(base);
+    }
+    Ok(norm)
+}
+
+fn check_dest_within_canonical_root(dest: &Path, canon_root: &Path) -> Result<(), String> {
+    let resolved_dest = resolve_prospective_path(dest)?;
+    if !resolved_dest.starts_with(canon_root) {
+        return Err(format!(
+            "refusing unpack path '{}' escaping target root via symlinked ancestor",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn atomic_write_unpack(dest: &Path, bytes: &[u8], canon_root: &Path) -> Result<(), String> {
+    check_dest_within_canonical_root(dest, canon_root)?;
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("failed creating parent dir for {}: {e}", dest.display()))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("failed canonicalizing parent dir {}: {e}", parent.display()))?;
+        if !canon_parent.starts_with(canon_root) {
+            return Err(format!(
+                "refusing temp/file write outside target root for {}",
+                dest.display()
+            ));
+        }
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
@@ -1185,6 +1249,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
             .await
             .map_err(|e| format!("failed to create target_dir: {e}"))?;
     }
+    let canon_root = resolve_prospective_path(&opts.target_dir)?;
 
     let mut created = 0usize;
     let mut updated = 0usize;
@@ -1210,7 +1275,19 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let dest = opts.target_dir.join(&rel);
 
-        // Guard against symlink overwrites (including symlinked parent components inside target_dir)
+        // Guard against symlinked parent directories escaping target_dir
+        if let Err(reason) = check_dest_within_canonical_root(&dest, &canon_root) {
+            skipped += 1;
+            files.push(UnpackFileStatus {
+                rel_path: rel_str,
+                action: "skipped".to_string(),
+                bytes: content.len(),
+                reason: Some(reason),
+            });
+            continue;
+        }
+
+        // Guard against symlink overwrites
         if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
             if meta.file_type().is_symlink() {
                 skipped += 1;
@@ -1236,7 +1313,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
                 continue;
             }
             if !opts.dry_run {
-                atomic_write_unpack(&dest, content.as_bytes()).await?;
+                atomic_write_unpack(&dest, content.as_bytes(), &canon_root).await?;
             }
             updated += 1;
             files.push(UnpackFileStatus {
@@ -1247,7 +1324,7 @@ pub async fn unpack_from_markdown(opts: &UnpackOptions) -> Result<UnpackResult, 
             });
         } else {
             if !opts.dry_run {
-                atomic_write_unpack(&dest, content.as_bytes()).await?;
+                atomic_write_unpack(&dest, content.as_bytes(), &canon_root).await?;
             }
             created += 1;
             files.push(UnpackFileStatus {
@@ -1281,6 +1358,12 @@ pub struct VerifyOptions {
     pub timeout_secs: u64,
     #[serde(default)]
     pub errors_md_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_root: bool,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub tainted: bool,
 }
 
 fn default_verify_timeout() -> u64 {
@@ -1295,6 +1378,9 @@ impl VerifyOptions {
             run_tests: false,
             timeout_secs: default_verify_timeout(),
             errors_md_path: None,
+            allow_root: false,
+            workspace_root: None,
+            tainted: false,
         }
     }
 }
@@ -1381,6 +1467,9 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
     let Some(re) = error_loc_re() else {
         return String::new();
     };
+    let Ok(canon_proj) = std::fs::canonicalize(project_dir) else {
+        return String::new();
+    };
     let mut seen = BTreeSet::new();
     let mut out = String::new();
     for cap in re.captures_iter(output) {
@@ -1409,13 +1498,19 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
                 project_dir.join(p)
             }
         };
-        let Ok(src) = std::fs::read_to_string(&candidate) else {
+        let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_cand.starts_with(&canon_proj) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&canon_cand) else {
             continue;
         };
         let lines: Vec<&str> = src.lines().collect();
         let start = line_no.saturating_sub(5).max(1);
         let end = (line_no + 4).min(lines.len());
-        let lang = lang_for_path(&candidate);
+        let lang = lang_for_path(&canon_cand);
         let _ = writeln!(out, "#### `{file_raw}:{line_no}`\n```{lang}");
         for ln in start..=end {
             let marker = if ln == line_no { ">>>" } else { "   " };
@@ -1426,7 +1521,7 @@ fn extract_error_snippets(project_dir: &Path, output: &str, max_snippets: usize)
             break;
         }
     }
-    out
+    redact_secrets_in_text(&out)
 }
 
 /// Run auto-detected or explicit verification commands on a project and produce a structured `errors.md`.
@@ -1443,68 +1538,76 @@ pub async fn verify_project(opts: &VerifyOptions) -> Result<VerifyResult, String
         return Err("no verification commands detected or provided for this project".to_string());
     }
 
-    let timeout = std::time::Duration::from_secs(opts.timeout_secs.clamp(5, 300));
+    let ws_root = opts
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| opts.project_dir.clone());
+    let timeout_secs = opts.timeout_secs.clamp(5, 300);
     let mut checks = Vec::with_capacity(cmds.len());
     let mut all_passed = true;
 
     for cmd in &cmds {
-        let start = std::time::Instant::now();
-        let mut child = tokio::process::Command::new("bash");
-        child
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&opts.project_dir)
-            .env("PATH", format!("/root/.cargo/bin:{}", std::env::var("PATH").unwrap_or_default()));
-
-        let out = tokio::time::timeout(timeout, child.output()).await;
-        let duration_ms = start.elapsed().as_millis();
-
-        match out {
-            Ok(Ok(res)) => {
-                let code = res.status.code().unwrap_or(-1);
-                let passed = res.status.success();
-                if !passed {
-                    all_passed = false;
-                }
-                let mut combined = String::new();
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                if !stdout.trim().is_empty() {
-                    combined.push_str(stdout.trim());
-                    combined.push('\n');
-                }
-                if !stderr.trim().is_empty() {
-                    combined.push_str(stderr.trim());
-                }
-                checks.push(VerifyCheckOutput {
-                    command: cmd.clone(),
-                    exit_code: code,
-                    passed,
-                    duration_ms,
-                    output: redact_secrets_in_text(&combined),
-                });
-            }
-            Ok(Err(e)) => {
+        let guard_ctx = crate::command_guard::CommandGuardContext {
+            allow_root: opts.allow_root,
+            cwd: &opts.project_dir,
+            workspace_root: &ws_root,
+            tainted: opts.tainted,
+            interactive: false,
+        };
+        match crate::command_guard::evaluate_command(cmd, &guard_ctx) {
+            crate::command_guard::CommandVerdict::Allowed => {}
+            crate::command_guard::CommandVerdict::Denied { rule, reason } => {
                 all_passed = false;
                 checks.push(VerifyCheckOutput {
                     command: cmd.clone(),
-                    exit_code: -1,
+                    exit_code: 126,
                     passed: false,
-                    duration_ms,
-                    output: format!("Failed to spawn command: {e}"),
+                    duration_ms: 0,
+                    output: format!("CommandGuard blocked ({rule}): {reason}"),
                 });
+                continue;
             }
-            Err(_) => {
+            crate::command_guard::CommandVerdict::NeedsApproval { risk, reason, .. } => {
                 all_passed = false;
                 checks.push(VerifyCheckOutput {
                     command: cmd.clone(),
-                    exit_code: 124,
+                    exit_code: 126,
                     passed: false,
-                    duration_ms,
-                    output: format!("Command timed out after {}s", timeout.as_secs()),
+                    duration_ms: 0,
+                    output: format!("CommandGuard requires approval ({risk}): {reason}"),
                 });
+                continue;
             }
         }
+
+        let exec_opts = crate::exec_backend::ExecOptions::for_shell(
+            cmd.clone(),
+            opts.project_dir.clone(),
+            ws_root.clone(),
+            timeout_secs,
+            opts.allow_root,
+        );
+        let outcome = crate::exec_backend::run_exec_command(&exec_opts).await;
+        let code = outcome.exit_code.unwrap_or(if outcome.timed_out { 124 } else { -1 });
+        let passed = !outcome.timed_out && code == 0;
+        if !passed {
+            all_passed = false;
+        }
+        let mut combined = String::new();
+        if !outcome.stdout.trim().is_empty() {
+            combined.push_str(outcome.stdout.trim());
+            combined.push('\n');
+        }
+        if !outcome.stderr.trim().is_empty() {
+            combined.push_str(outcome.stderr.trim());
+        }
+        checks.push(VerifyCheckOutput {
+            command: cmd.clone(),
+            exit_code: code,
+            passed,
+            duration_ms: outcome.elapsed_ms,
+            output: redact_secrets_in_text(&combined),
+        });
     }
 
     let mut md = String::with_capacity(4096);
@@ -1660,6 +1763,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
 
         let err_md = dir.path().join("errors.md");
         let mut vopts = VerifyOptions::new(dir.path().to_path_buf());
+        vopts.allow_root = true;
         vopts.errors_md_path = Some(err_md.clone());
         let res1 = verify_project(&vopts).await.unwrap();
         assert!(!res1.passed);
@@ -1670,6 +1774,61 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
         let res2 = verify_project(&vopts).await.unwrap();
         assert!(res2.passed);
         assert!(res2.errors_md.contains("Verification Passed"));
+
+        // C1 regression guard: CommandGuard blocks non-root sensitive commands & snippet extractor rejects outside paths
+        let mut guarded = VerifyOptions::new(dir.path().to_path_buf());
+        guarded.allow_root = false;
+        guarded.commands = vec!["cat /etc/agy-telegram/bot.env".to_string()];
+        let res3 = verify_project(&guarded).await.unwrap();
+        assert!(!res3.passed);
+        assert!(res3.checks[0].output.contains("CommandGuard blocked"));
+        let outside_snip = extract_error_snippets(dir.path(), "/etc/passwd:1: error: boom", 3);
+        assert!(outside_snip.is_empty());
+
+        // Thread 3 regression guard: symlinked ancestor inside target_dir must NOT allow unpack escape
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            let link_dir = dir.path().join("pkg");
+            std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+            let escape_md = "### `pkg/nested/escape.txt`\n```text\nPWNED\n```\n".to_string();
+            let ures = unpack_from_markdown(&UnpackOptions {
+                target_dir: dir.path().to_path_buf(),
+                markdown: escape_md,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+            assert_eq!(ures.skipped, 1);
+            assert_eq!(ures.created, 0);
+            assert!(!outside.path().join("nested").exists());
+
+            // Thread #96.2 regression: dry_run preview into a brand-new nonexistent target_dir succeeds
+            let new_target = dir.path().join("brand_new_proj");
+            assert!(!new_target.exists());
+            let dry_res = unpack_from_markdown(&UnpackOptions {
+                target_dir: new_target.clone(),
+                markdown: "### `src/main.rs`\n```rust\nfn main() {}\n```\n".to_string(),
+                dry_run: true,
+            })
+            .await
+            .unwrap();
+            assert_eq!(dry_res.created, 1);
+            assert_eq!(dry_res.skipped, 0);
+            assert!(!new_target.exists(), "dry_run must not create target_dir");
+
+            // Thread #96.3 regression: 0700 project dir created by service succeeds when allow_root=true
+            use std::os::unix::fs::PermissionsExt;
+            let priv_proj = TempDir::new().unwrap();
+            std::fs::set_permissions(priv_proj.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(priv_proj.path().join("ok.py"), "x = 1\n").unwrap();
+            let mut root_vopts = VerifyOptions::new(priv_proj.path().to_path_buf());
+            root_vopts.allow_root = true;
+            root_vopts.commands = vec!["python3 -c \"open('build_out.txt','w').write('ok')\"".to_string()];
+            let priv_res = verify_project(&root_vopts).await.unwrap();
+            assert!(priv_res.passed, "expected trusted allow_root=true verify to pass on 0700 dir: {}", priv_res.errors_md);
+            assert!(priv_proj.path().join("build_out.txt").exists());
+        }
     }
 
     #[tokio::test]

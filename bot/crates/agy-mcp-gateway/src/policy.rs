@@ -121,6 +121,7 @@ impl PolicyEngine {
         }
 
         // 4. Capability checks by risk level
+        let is_delegated_ai_exec = matches!(tool, "oh_delegate_agent" | "oh_dev_loop");
         match risk {
             ToolRisk::ReadOnly => {}
             ToolRisk::Write => {
@@ -134,6 +135,11 @@ impl PolicyEngine {
                 if !principal.allow_exec {
                     return PolicyDecision::Deny {
                         reason: format!("Tool '{tool}' requires exec scope"),
+                    };
+                }
+                if is_delegated_ai_exec && !principal.allow_models_run {
+                    return PolicyDecision::Deny {
+                        reason: format!("Tool '{tool}' requires models:run scope"),
                     };
                 }
             }
@@ -164,7 +170,7 @@ impl PolicyEngine {
         }
 
         // 6. Daily AI budget check (anti-ban quota protection)
-        if risk == ToolRisk::AiModelRun {
+        if risk == ToolRisk::AiModelRun || is_delegated_ai_exec {
             let cap = principal
                 .daily_ai_cap
                 .unwrap_or(cfg.limits.default_daily_ai_cap);
@@ -334,5 +340,43 @@ mod tests {
         let p2 = eng.try_acquire_ai_slot();
         let p3 = eng.try_acquire_ai_slot();
         assert!(p1.is_some() && p2.is_some() && p3.is_none());
+
+        // Thread #96.4 regression: oh_delegate_agent & oh_dev_loop require BOTH exec+HITL AND models:run+daily_ai_cap
+        let mut no_models = dev_principal();
+        no_models.principal_id = "key:exec-only".to_string();
+        no_models.allow_models_run = false;
+        assert!(matches!(
+            eng.evaluate(
+                &no_models,
+                SectionId::Openhands,
+                "oh_delegate_agent",
+                ToolRisk::HighRiskExec,
+                &json!({"task": "hi"})
+            ),
+            PolicyDecision::Deny { ref reason } if reason.contains("models:run")
+        ));
+        let mut capped = dev_principal();
+        capped.principal_id = "key:capped-deleg".to_string();
+        capped.daily_ai_cap = Some(1);
+        assert!(matches!(
+            eng.evaluate(
+                &capped,
+                SectionId::Openhands,
+                "oh_delegate_agent",
+                ToolRisk::HighRiskExec,
+                &json!({"task": "t1"})
+            ),
+            PolicyDecision::RequireHitl { .. }
+        ));
+        assert!(matches!(
+            eng.evaluate(
+                &capped,
+                SectionId::Openhands,
+                "oh_dev_loop",
+                ToolRisk::HighRiskExec,
+                &json!({"task": "t2"})
+            ),
+            PolicyDecision::Deny { ref reason } if reason.contains("Daily AI execution cap")
+        ));
     }
 }

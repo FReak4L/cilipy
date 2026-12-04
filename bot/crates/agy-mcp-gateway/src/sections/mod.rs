@@ -21,7 +21,8 @@ use std::sync::Arc;
 use agy_ext::mcp_client::{global_mcp_pool, is_readonly_mcp_tool, list_stdio_mcp_tools};
 use agy_ext::mcp_config::{get_mcp_server_raw, list_mcp_servers_raw, McpServerRaw};
 use agy_ext::openhands_mcp::{
-    handle_mcp_request as handle_openhands_rpc, openhands_mcp_tools_schema, OpenHandsMcpContext,
+    handle_mcp_request_with_privileges as handle_openhands_rpc_with_privileges,
+    openhands_mcp_tools_schema, OpenHandsMcpContext,
 };
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -147,7 +148,7 @@ fn classify_openhands_risk(name: &str) -> ToolRisk {
         | "oh_inspect_image" | "oh_microagents" | "oh_pack_md" => ToolRisk::ReadOnly,
         "oh_file_editor" | "oh_patch_file" | "oh_multi_edit" | "oh_task_tracker"
         | "oh_apply_md" => ToolRisk::Write,
-        "oh_delegate_agent" | "oh_dev_loop" => ToolRisk::AiModelRun,
+        "oh_delegate_agent" | "oh_dev_loop" => ToolRisk::HighRiskExec,
         _ => ToolRisk::HighRiskExec, // oh_execute_code, oh_pty_start, oh_process_manage, oh_git_ops, oh_verify
     }
 }
@@ -242,7 +243,7 @@ fn federation_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "fed_call_tool".to_string(),
             section: SectionId::Federation,
-            risk: ToolRisk::Write,
+            risk: ToolRisk::HighRiskExec,
             untrusted_output: true,
             description: "Invoke any tool on any enabled upstream MCP server via pooled stdio transport (checked against manifest pins & secret redaction).".to_string(),
             input_schema: json!({
@@ -324,7 +325,7 @@ pub async fn dispatch_section_tool(
     cancel: watch::Receiver<bool>,
 ) -> std::result::Result<Value, String> {
     match spec.section {
-        SectionId::Openhands => call_openhands_inproc(env, &spec.name, args).await,
+        SectionId::Openhands => call_openhands_inproc(env, principal, &spec.name, args).await,
         SectionId::Search => call_upstream_mcp(env, "search-v3", &spec.name, args, 45.0).await,
         SectionId::Skillhub => call_skillhub_section(env, &spec.name, args).await,
         SectionId::Memory => call_memory_section(env, principal, &spec.name, args).await,
@@ -357,6 +358,7 @@ pub async fn dispatch_section_tool(
 
 async fn call_openhands_inproc(
     env: &Arc<SectionEnv>,
+    principal: &AuthenticatedPrincipal,
     tool: &str,
     args: Value,
 ) -> std::result::Result<Value, String> {
@@ -369,7 +371,7 @@ async fn call_openhands_inproc(
             "arguments": args
         }
     });
-    let resp = handle_openhands_rpc(&rpc, &env.openhands_ctx)
+    let resp = handle_openhands_rpc_with_privileges(&rpc, &env.openhands_ctx, principal.allow_root_access)
         .await
         .ok_or_else(|| "OpenHands returned empty response".to_string())?;
     if let Some(err) = resp.get("error") {
@@ -538,6 +540,13 @@ async fn call_federation_section(
             let raw = resolve_enabled_server(&env.mcp_config, srv_name)?;
             let canonical_srv = &raw.name;
 
+            if !principal.allow_root_access
+                && !agy_ext::agent_runtime::is_non_root_allowed_mcp(canonical_srv, target_tool)
+            {
+                return Err(format!(
+                    "Permission denied: federated tool '{canonical_srv}.{target_tool}' requires root_access"
+                ));
+            }
             if !principal.allow_write && !is_readonly_mcp_tool(target_tool) {
                 return Err(format!(
                     "Tool '{canonical_srv}.{target_tool}' is not read-only and requires write scope"
@@ -611,4 +620,16 @@ async fn call_upstream_mcp(
         .call_pooled_stdio_mcp_cmd(&cmd, tool_name, arguments, Some(&env_map), timeout_secs)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn federation_non_root_gate_blocks_openhands_and_install_skill() {
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("openhands", "oh_file_editor"));
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("OpenHands", "oh_execute_code"));
+        assert!(!agy_ext::agent_runtime::is_non_root_allowed_mcp("skills-catalog", "install_skill"));
+        assert!(agy_ext::agent_runtime::is_non_root_allowed_mcp("skills-catalog", "search_skills"));
+        assert!(agy_ext::agent_runtime::is_non_root_allowed_mcp("search-v3", "search_web_v3"));
+    }
 }
