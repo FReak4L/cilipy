@@ -73,7 +73,7 @@ STEPS (DO IN ORDER):
 1. Check `validityDays`, `guaranteeDays`, and delivery type in INPUT. Quote them verbatim.
 2. Run `python3 scripts/validate_catalog.py <input.json>` FIRST (pass the full catalog JSON when checking cross-SKU FAQ duplicates, and filter the validator's findings to the selected SKU's `id`).
 3. Combine the selected SKU's validator findings with manual fact checks. If 0 defects remain for the selected SKU, output: {"status":"CLEAN","patch":{}} and STOP.
-4. Otherwise output ONLY a JSON delta containing the minimal changed keys for the selected SKU (preserving all clean sentences verbatim), then re-run `python3 scripts/validate_catalog.py <patched.json>` until 0 defects remain for that SKU.
+4. Otherwise output ONLY a JSON delta containing the minimal changed keys for the selected SKU (preserving all clean sentences verbatim), merge that delta into a copy of the full product/catalog JSON (`merged.json`), and re-run `python3 scripts/validate_catalog.py <merged.json>` until 0 defects remain for that SKU's `id`.
 ```
 
 ### B. Tier-M Prompt Template (Standard Models: `sonnet`, `flash`, `gpt-5-mini`)
