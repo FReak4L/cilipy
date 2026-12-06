@@ -277,15 +277,42 @@ impl OutQueue {
     }
 
     /// Marks `key` delivered and removes it from persistent storage.
+    /// Returns an error if persisting the removal fails while keeping the in-memory removal
+    /// and `dirty` flag active so the message is never re-sent.
     pub fn done(&self, key: &str) -> Result<bool> {
-        self.done_matching(key, None)
+        self.done_matching(key, None, true)
+    }
+
+    /// Best-effort flush of any pending `dirty` snapshot without sending messages (for clean shutdown).
+    pub fn flush_pending(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _persist = self
+            .save_lock
+            .lock()
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let snapshot = {
+            let guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            guard.clone()
+        };
+        self.persist_while_holding_save_lock(&snapshot)?;
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn done_instance(&self, key: &str, instance_id: u64) -> Result<bool> {
-        self.done_matching(key, Some(instance_id))
+        self.done_matching(key, Some(instance_id), false)
     }
 
-    fn done_matching(&self, key: &str, instance_id: Option<u64>) -> Result<bool> {
+    fn done_matching(&self, key: &str, instance_id: Option<u64>, propagate_err: bool) -> Result<bool> {
         use std::sync::atomic::Ordering;
         let _persist = self
             .save_lock
@@ -310,6 +337,9 @@ impl OutQueue {
                     // Keep the in-memory removal active and mark `dirty` so a delivered message
                     // is never re-sent while persistence retries on the next flush.
                     self.dirty.store(true, Ordering::Release);
+                    if propagate_err {
+                        return Err(e);
+                    }
                     warn!(error = %e, "outbox done persist failed; keeping removal in memory and retrying later");
                 }
             }
