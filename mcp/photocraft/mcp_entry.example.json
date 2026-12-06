@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "photocraft": {
+      "command": "/opt/cilipy/mcp/photocraft/photocraft-mcp-launcher.sh",
+      "env": {
+        "PHOTOCRAFT_BIN": "/usr/local/bin/photocraft-cli",
+        "PHOTOCRAFT_READ_ROOT": "/srv/workspace",
+        "PHOTOCRAFT_WRITE_ROOT": "/srv/workspace"
+      }
+    }
+  }
+}
