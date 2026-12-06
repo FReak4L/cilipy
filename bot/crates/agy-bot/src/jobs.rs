@@ -2838,14 +2838,37 @@ impl JobManager {
                             }
                         }
                     }
-                    // Re-acquire `inflight` AFTER `global_permit` (strict lock ordering).
-                    // If `a.id` became busy while paused for model selection, loop back with
-                    // `a.id` pinned and the chosen model applied so the standard wait path runs.
+                    // Re-acquire `inflight` for the EXACT selected account `a.id` AFTER `global_permit`
+                    // (strict `global_permit -> inflight` lock ordering). Wait right here until `a.id`
+                    // frees up or the user stops/cancels — never switching accounts, losing `decision`,
+                    // or consuming an engine attempt.
                     if inflight.is_none() && !matches!(decision, ModelDecision::Cancelled(_)) {
                         if let Some(ref p) = pool {
-                            let re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
+                            let re_deadline = tokio::time::Instant::now()
+                                + Duration::from_secs(45);
+                            let mut re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
                                 self.account_proxy_allowed(cand)
                             });
+                            while re_picked.is_none()
+                                && tokio::time::Instant::now() < re_deadline
+                                && !active_entry.stop_requested.load(Ordering::SeqCst)
+                                && p.breaker_status().is_none()
+                            {
+                                let notified = self.account_freed.notified();
+                                tokio::pin!(notified);
+                                tokio::select! {
+                                    _ = &mut notified => {}
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                    _ = cancel_rx.changed() => {
+                                        if active_entry.stop_requested.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
+                                    self.account_proxy_allowed(cand)
+                                });
+                            }
                             if re_picked.is_some() {
                                 inflight = Some(InFlightGuard(
                                     Arc::clone(p),
@@ -2853,11 +2876,10 @@ impl JobManager {
                                     Arc::clone(&self.account_freed),
                                 ));
                             } else {
-                                if let ModelDecision::Use(ref chosen) = decision {
-                                    engine_req.model = Some(chosen.clone());
+                                if let Some(mid) = status_msg_id {
+                                    let _ = self.client.delete_message(req.chat_id, mid).await;
                                 }
-                                pinned_account = Some(a.id.clone());
-                                continue;
+                                return Ok(());
                             }
                         }
                     }

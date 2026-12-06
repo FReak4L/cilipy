@@ -540,8 +540,8 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
     }
     let canon = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let cur_epoch = mcp_config_epoch();
-    let fp = file_fingerprint(&canon);
-    if let Some((mtime_ns, len)) = fp {
+    let fp_before = file_fingerprint(&canon);
+    if let Some((mtime_ns, len)) = fp_before {
         if let Ok(cache) = raw_servers_cache().lock() {
             if let Some(hit) = cache.get(&canon) {
                 if hit.mtime_ns == mtime_ns && hit.len == len && hit.epoch == cur_epoch {
@@ -606,7 +606,11 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
             headers,
         });
     }
-    if let Some((mtime_ns, len)) = file_fingerprint(&canon) {
+    // Cache ONLY when fingerprint and epoch stayed identical across the load so a concurrent
+    // file replacement can never bind old parsed servers to a new file's fingerprint.
+    let fp_after = file_fingerprint(&canon);
+    let epoch_after = mcp_config_epoch();
+    if let (Some((mtime_ns, len)), true) = (fp_before, fp_before == fp_after && cur_epoch == epoch_after) {
         if let Ok(mut cache) = raw_servers_cache().lock() {
             if cache.len() >= 64 && !cache.contains_key(&canon) {
                 cache.clear();

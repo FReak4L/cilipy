@@ -372,14 +372,39 @@ pub async fn run_execute_code(
     let counter_srv = Arc::clone(&call_counter);
     let disp_srv = Arc::clone(&dispatcher);
 
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_task = tokio::spawn(async move {
         let mut clients = tokio::task::JoinSet::new();
-        while let Ok((stream, _addr)) = listener.accept().await {
-            while clients.try_join_next().is_some() {}
-            let d = Arc::clone(&disp_srv);
-            let c = Arc::clone(&counter_srv);
-            clients.spawn(handle_rpc_client(stream, d, c));
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _addr)) => {
+                            while clients.try_join_next().is_some() {}
+                            let d = Arc::clone(&disp_srv);
+                            let c = Arc::clone(&counter_srv);
+                            clients.spawn(handle_rpc_client(stream, d, c));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
         }
+        // Give already-dispatched RPC calls (e.g. atomic `multi_edit` commit/rollback)
+        // a brief bounded grace window to finish cleanly before aborting stalled readers.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !clients.is_empty() {
+            let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(rem, clients.join_next()).await.is_err() {
+                break;
+            }
+        }
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
     });
 
     // When running inside bubblewrap (non-root OR network-isolated), bind the ephemeral rpc_dir
@@ -428,8 +453,8 @@ pub async fn run_execute_code(
             let canon_cwd =
                 std::fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf());
             if canon_cwd == Path::new("/") || canon_cwd.starts_with("/run/agy-rpc") {
-                srv_task.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(100), srv_task).await;
+                let _ = shutdown_tx.send(());
+                let _ = tokio::time::timeout(Duration::from_millis(250), srv_task).await;
                 return format!(
                     "[execute_code | error] refusing to bind conflicting sandbox cwd `{}`",
                     canon_cwd.display()
@@ -446,8 +471,8 @@ pub async fn run_execute_code(
     }
 
     let outcome = run_exec_command(&exec_opts).await;
-    srv_task.abort();
-    let _ = tokio::time::timeout(Duration::from_millis(100), srv_task).await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(3), srv_task).await;
 
     let rpc_calls = call_counter.load(Ordering::SeqCst).min(MAX_RPC_CALLS_PER_RUN);
     format!(

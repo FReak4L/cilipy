@@ -606,12 +606,35 @@ impl AclStore {
         })
     }
 
-    fn persist_snapshot(&self, snapshot: &AclData) -> Result<()> {
+    /// Single writer serialization protocol for ALL ACL mutations:
+    /// acquires `save_lock` BEFORE `inner.write()`, drops `inner.write()` before executing the
+    /// blocking double-`fsync` write, and holds `save_lock` until disk persistence completes so
+    /// concurrent readers never wait on disk I/O and snapshots can never reorder on disk.
+    fn write_and_persist<R>(
+        &self,
+        f: impl FnOnce(&mut AclInner) -> Result<(R, bool)>,
+    ) -> Result<R> {
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("acl save lock poisoned: {e}")))?;
-        atomic_write_json(&self.path, snapshot, true)
+        let (res, snapshot) = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
+            let (res, should_save) = f(&mut guard)?;
+            let snapshot = if should_save {
+                Some(guard.data.clone())
+            } else {
+                None
+            };
+            (res, snapshot)
+        };
+        if let Some(ref data) = snapshot {
+            atomic_write_json(&self.path, data, true)?;
+        }
+        Ok(res)
     }
 
     /// Registers additional owner IDs (e.g. from comma-separated `OWNER_ID` or `OWNER_IDS`).
@@ -753,26 +776,11 @@ impl AclStore {
     }
 
     /// Deterministic timestamp variant of [`Self::touch_user`].
-    /// Drops the in-memory `RwLock` before executing the atomic double-`fsync` disk write
-    /// so concurrent readers (`is_approved`, `get_user`) never stall on disk I/O.
     pub fn touch_user_at(&self, user: &User, now: f64) -> Result<AclUser> {
-        let (rec, snapshot) = {
-            let mut guard = self
-                .inner
-                .write()
-                .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-            let (rec, should_save) = touch_user_locked(&mut guard, &self.owner_ids, user, now);
-            let snapshot = if should_save {
-                Some(guard.data.clone())
-            } else {
-                None
-            };
-            (rec, snapshot)
-        };
-        if let Some(data) = snapshot {
-            self.persist_snapshot(&data)?;
-        }
-        Ok(rec)
+        self.write_and_persist(|guard| {
+            let (rec, should_save) = touch_user_locked(guard, &self.owner_ids, user, now);
+            Ok((rec, should_save))
+        })
     }
 
     /// Records an unapproved `/start` attempt, returning `(record, should_notify_owner)`.
@@ -788,87 +796,80 @@ impl AclStore {
         let ukey = uid.to_string();
         let meta = UserMeta::from_tg(user);
 
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
+        self.write_and_persist(|guard| {
+            let already_approved = self.is_owner(uid)
+                || guard
+                    .data
+                    .users
+                    .get(&ukey)
+                    .is_some_and(|r| r.status == UserStatus::Approved);
 
-        let already_approved = self.is_owner(uid)
-            || guard
+            if already_approved {
+                let (rec, should_save) = touch_user_locked(guard, &self.owner_ids, user, now);
+                return Ok(((rec, false), should_save));
+            }
+
+            let existing_status = guard.data.users.get(&ukey).map(|r| r.status);
+            let is_new = existing_status.is_none();
+            let is_blocked = existing_status == Some(UserStatus::Blocked);
+
+            if is_new {
+                let pending_count = guard
+                    .data
+                    .users
+                    .values()
+                    .filter(|r| r.status == UserStatus::Pending)
+                    .count();
+                let cap = self.max_pending();
+                if pending_count >= cap {
+                    warn!(
+                        uid,
+                        pending_count,
+                        cap,
+                        "ACL pending stranger cap reached; dropping new /start without disk write"
+                    );
+                    let ephemeral =
+                        make_user_record(uid, UserStatus::Pending, "user", Perms::default(), now, &meta);
+                    return Ok(((ephemeral, false), false));
+                }
+            }
+
+            let last_save = guard.last_touch_save.get(&uid).copied().unwrap_or(0.0);
+            let save_due = (now - last_save) >= START_SPAM_SAVE_DEBOUNCE_SECS;
+
+            let rec = guard
                 .data
                 .users
-                .get(&ukey)
-                .is_some_and(|r| r.status == UserStatus::Approved);
+                .entry(ukey.clone())
+                .or_insert_with(|| make_user_record(uid, UserStatus::Pending, "user", Perms::default(), now, &meta));
 
-        if already_approved {
-            let (rec, should_save) = touch_user_locked(&mut guard, &self.owner_ids, user, now);
-            if should_save {
-                atomic_write_json(&self.path, &guard.data, true)?;
+            meta.apply_to(rec);
+            rec.last_seen = now;
+
+            if is_blocked {
+                let snapshot = rec.clone();
+                if save_due {
+                    guard.last_touch_save.insert(uid, now);
+                }
+                return Ok(((snapshot, false), save_due));
             }
-            return Ok((rec, false));
-        }
 
-        let existing_status = guard.data.users.get(&ukey).map(|r| r.status);
-        let is_new = existing_status.is_none();
-        let is_blocked = existing_status == Some(UserStatus::Blocked);
-
-        if is_new {
-            let pending_count = guard
-                .data
-                .users
-                .values()
-                .filter(|r| r.status == UserStatus::Pending)
-                .count();
-            let cap = self.max_pending();
-            if pending_count >= cap {
-                warn!(
-                    uid,
-                    pending_count,
-                    cap,
-                    "ACL pending stranger cap reached; dropping new /start without disk write"
-                );
-                let ephemeral =
-                    make_user_record(uid, UserStatus::Pending, "user", Perms::default(), now, &meta);
-                return Ok((ephemeral, false));
+            rec.status = UserStatus::Pending;
+            let cooldown = self.start_notify_cooldown as f64;
+            let should_notify = match rec.last_start_notify_ts {
+                None => true,
+                Some(last) => (now - last) >= cooldown,
+            };
+            if should_notify {
+                rec.last_start_notify_ts = Some(now);
             }
-        }
-
-        let last_save = guard.last_touch_save.get(&uid).copied().unwrap_or(0.0);
-        let save_due = (now - last_save) >= START_SPAM_SAVE_DEBOUNCE_SECS;
-
-        let rec = guard
-            .data
-            .users
-            .entry(ukey.clone())
-            .or_insert_with(|| make_user_record(uid, UserStatus::Pending, "user", Perms::default(), now, &meta));
-
-        meta.apply_to(rec);
-        rec.last_seen = now;
-
-        if is_blocked {
             let snapshot = rec.clone();
-            if save_due {
+            let should_save = is_new || should_notify || save_due;
+            if should_save {
                 guard.last_touch_save.insert(uid, now);
-                atomic_write_json(&self.path, &guard.data, true)?;
             }
-            return Ok((snapshot, false));
-        }
-
-        rec.status = UserStatus::Pending;
-        let cooldown = self.start_notify_cooldown as f64;
-        let should_notify = match rec.last_start_notify_ts {
-            None => true,
-            Some(last) => (now - last) >= cooldown,
-        };
-        if should_notify {
-            rec.last_start_notify_ts = Some(now);
-        }
-        let snapshot = rec.clone();
-        if is_new || should_notify || save_due {
-            guard.last_touch_save.insert(uid, now);
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok((snapshot, should_notify))
+            Ok(((snapshot, should_notify), should_save))
+        })
     }
 
     /// Sets a non-owner user's approval status, optionally recording `by_uid` and applying a preset.
@@ -896,41 +897,37 @@ impl AclStore {
                 "Cannot modify owner status".into(),
             ));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
+        self.write_and_persist(|guard| {
+            let ukey = uid.to_string();
+            if !guard.data.users.contains_key(&ukey) {
+                guard.data.users.insert(
+                    ukey.clone(),
+                    make_user_record(
+                        uid,
+                        UserStatus::Pending,
+                        "user",
+                        Perms::default(),
+                        now,
+                        &UserMeta::default(),
+                    ),
+                );
+            }
 
-        let ukey = uid.to_string();
-        if !guard.data.users.contains_key(&ukey) {
-            guard.data.users.insert(
-                ukey.clone(),
-                make_user_record(
-                    uid,
-                    UserStatus::Pending,
-                    "user",
-                    Perms::default(),
-                    now,
-                    &UserMeta::default(),
-                ),
-            );
-        }
+            if let Some(rec) = guard.data.users.get_mut(&ukey) {
+                apply_status_to_record(rec, status, by_uid, preset, now);
+            }
+            if status == UserStatus::Approved {
+                guard.data.suppressed_seeds.retain(|&x| x != uid);
+            }
 
-        if let Some(rec) = guard.data.users.get_mut(&ukey) {
-            apply_status_to_record(rec, status, by_uid, preset, now);
-        }
-        if status == UserStatus::Approved {
-            guard.data.suppressed_seeds.retain(|&x| x != uid);
-        }
-
-        let snapshot = guard
-            .data
-            .users
-            .get(&ukey)
-            .cloned()
-            .ok_or_else(|| BridgeError::Internal("missing user after insert".into()))?;
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(snapshot)
+            let snapshot = guard
+                .data
+                .users
+                .get(&ukey)
+                .cloned()
+                .ok_or_else(|| BridgeError::Internal("missing user after insert".into()))?;
+            Ok((snapshot, true))
+        })
     }
 
     /// Returns the effective [`RoleTier`] for `uid` (`Owner` for `owner_id`, stored tier for non-owners).
@@ -983,33 +980,28 @@ impl AclStore {
             ));
         }
         let now = now_secs();
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let ukey = uid.to_string();
-        let rec = guard.data.users.entry(ukey).or_insert_with(|| {
-            make_user_record(
-                uid,
-                UserStatus::Pending,
-                "user",
-                Perms::default(),
-                now,
-                &UserMeta::default(),
-            )
-        });
-        rec.role = tier.as_str().to_string();
-        if apply_defaults {
-            rec.perms = match tier {
-                RoleTier::Admin => Perms::admin_default(),
-                RoleTier::User => Perms::user_default(),
-                RoleTier::Owner => Perms::owner(),
-            };
-        }
-        let snapshot = rec.clone();
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(snapshot)
+        self.write_and_persist(|guard| {
+            let ukey = uid.to_string();
+            let rec = guard.data.users.entry(ukey).or_insert_with(|| {
+                make_user_record(
+                    uid,
+                    UserStatus::Pending,
+                    "user",
+                    Perms::default(),
+                    now,
+                    &UserMeta::default(),
+                )
+            });
+            rec.role = tier.as_str().to_string();
+            if apply_defaults {
+                rec.perms = match tier {
+                    RoleTier::Admin => Perms::admin_default(),
+                    RoleTier::User => Perms::user_default(),
+                    RoleTier::Owner => Perms::owner(),
+                };
+            }
+            Ok((rec.clone(), true))
+        })
     }
 
     /// Checks whether `uid` effectively holds `perm` (owner always `true`; blocked/pending always `false`).
@@ -1042,26 +1034,21 @@ impl AclStore {
             )));
         }
         let now = now_secs();
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let ukey = uid.to_string();
-        let rec = guard.data.users.entry(ukey).or_insert_with(|| {
-            make_user_record(
-                uid,
-                UserStatus::Pending,
-                "user",
-                Perms::default(),
-                now,
-                &UserMeta::default(),
-            )
-        });
-        rec.perms.set(perm, val)?;
-        let snapshot = rec.clone();
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(snapshot)
+        self.write_and_persist(|guard| {
+            let ukey = uid.to_string();
+            let rec = guard.data.users.entry(ukey).or_insert_with(|| {
+                make_user_record(
+                    uid,
+                    UserStatus::Pending,
+                    "user",
+                    Perms::default(),
+                    now,
+                    &UserMeta::default(),
+                )
+            });
+            rec.perms.set(perm, val)?;
+            Ok((rec.clone(), true))
+        })
     }
 
     /// Applies a named [`RolePreset`] to a non-owner user.
@@ -1072,26 +1059,21 @@ impl AclStore {
             ));
         }
         let now = now_secs();
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let ukey = uid.to_string();
-        let rec = guard.data.users.entry(ukey).or_insert_with(|| {
-            make_user_record(
-                uid,
-                UserStatus::Pending,
-                "user",
-                Perms::default(),
-                now,
-                &UserMeta::default(),
-            )
-        });
-        rec.perms = preset.perms();
-        let snapshot = rec.clone();
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(snapshot)
+        self.write_and_persist(|guard| {
+            let ukey = uid.to_string();
+            let rec = guard.data.users.entry(ukey).or_insert_with(|| {
+                make_user_record(
+                    uid,
+                    UserStatus::Pending,
+                    "user",
+                    Perms::default(),
+                    now,
+                    &UserMeta::default(),
+                )
+            });
+            rec.perms = preset.perms();
+            Ok((rec.clone(), true))
+        })
     }
 
     /// Removes a non-owner user and suppresses future re-seeding from `ALLOWED_USER_IDS`.
@@ -1099,22 +1081,18 @@ impl AclStore {
         if self.is_owner(uid) {
             return Err(BridgeError::PermissionDenied("Cannot remove owner".into()));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let existed = guard.data.users.remove(&uid.to_string()).is_some();
-        guard.last_touch_save.remove(&uid);
-        guard.data.selected.retain(|&x| x != uid);
-        if !existed {
-            return Ok(false);
-        }
-        if !guard.data.suppressed_seeds.contains(&uid) {
-            guard.data.suppressed_seeds.push(uid);
-        }
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(true)
+        self.write_and_persist(|guard| {
+            let existed = guard.data.users.remove(&uid.to_string()).is_some();
+            guard.last_touch_save.remove(&uid);
+            guard.data.selected.retain(|&x| x != uid);
+            if !existed {
+                return Ok((false, false));
+            }
+            if !guard.data.suppressed_seeds.contains(&uid) {
+                guard.data.suppressed_seeds.push(uid);
+            }
+            Ok((true, true))
+        })
     }
 
     /// Lists users matching `filter`, sorted: owner first, then pending, approved, blocked
@@ -1162,62 +1140,52 @@ impl AclStore {
         if self.is_owner(uid) {
             return Ok(false);
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-        let new_state = if let Some(pos) = guard.data.selected.iter().position(|&x| x == uid) {
-            guard.data.selected.remove(pos);
-            false
-        } else {
-            guard.data.selected.push(uid);
-            true
-        };
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(new_state)
+        self.write_and_persist(|guard| {
+            let new_state = if let Some(pos) = guard.data.selected.iter().position(|&x| x == uid) {
+                guard.data.selected.remove(pos);
+                false
+            } else {
+                guard.data.selected.push(uid);
+                true
+            };
+            Ok((new_state, true))
+        })
     }
 
     /// Adds or removes multiple non-owner `uids` in `selected`, returning total selected count.
     pub fn select_many(&self, uids: &[i64], selected: bool) -> Result<usize> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-        let old = guard.data.selected.clone();
-        if selected {
-            let mut seen: HashSet<i64> = guard.data.selected.iter().copied().collect();
-            for &uid in uids {
-                if self.is_owner(uid) || !seen.insert(uid) {
-                    continue;
+        self.write_and_persist(|guard| {
+            let old = guard.data.selected.clone();
+            if selected {
+                let mut seen: HashSet<i64> = guard.data.selected.iter().copied().collect();
+                for &uid in uids {
+                    if self.is_owner(uid) || !seen.insert(uid) {
+                        continue;
+                    }
+                    guard.data.selected.push(uid);
                 }
-                guard.data.selected.push(uid);
+            } else {
+                let remove_set: HashSet<i64> = uids
+                    .iter()
+                    .copied()
+                    .filter(|&u| !self.is_owner(u))
+                    .collect();
+                guard.data.selected.retain(|u| !remove_set.contains(u));
             }
-        } else {
-            let remove_set: HashSet<i64> = uids
-                .iter()
-                .copied()
-                .filter(|&u| !self.is_owner(u))
-                .collect();
-            guard.data.selected.retain(|u| !remove_set.contains(u));
-        }
-        if guard.data.selected != old {
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(guard.data.selected.len())
+            let changed = guard.data.selected != old;
+            Ok((guard.data.selected.len(), changed))
+        })
     }
 
     /// Clears all selected non-owner UIDs and returns how many were cleared.
     pub fn clear_selection(&self) -> Result<usize> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-        let count = guard.data.selected.len();
-        if count > 0 {
-            guard.data.selected.clear();
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(count)
+        self.write_and_persist(|guard| {
+            let count = guard.data.selected.len();
+            if count > 0 {
+                guard.data.selected.clear();
+            }
+            Ok((count, count > 0))
+        })
     }
 
     /// Returns a cloned list of currently selected UIDs.
@@ -1237,26 +1205,21 @@ impl AclStore {
         by_uid: Option<i64>,
     ) -> Result<Vec<i64>> {
         let now = now_secs();
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
-        let mut modified = Vec::with_capacity(uids.len());
-        for uid in uids {
-            if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
-                apply_status_to_record(rec, status, by_uid, preset, now);
-                if status == UserStatus::Approved {
-                    guard.data.suppressed_seeds.retain(|&x| x != uid);
+        self.write_and_persist(|guard| {
+            let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
+            let mut modified = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
+                    apply_status_to_record(rec, status, by_uid, preset, now);
+                    if status == UserStatus::Approved {
+                        guard.data.suppressed_seeds.retain(|&x| x != uid);
+                    }
+                    modified.push(uid);
                 }
-                modified.push(uid);
             }
-        }
-        if !modified.is_empty() {
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(modified)
+            let dirty = !modified.is_empty();
+            Ok((modified, dirty))
+        })
     }
 
     /// Bulk-sets a single permission flag for a [`BulkTarget`], never touching the owner.
@@ -1266,44 +1229,34 @@ impl AclStore {
                 "Invalid permission: '{perm}'"
             )));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
-        let mut modified = Vec::with_capacity(uids.len());
-        for uid in uids {
-            if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
-                rec.perms.set(perm, Some(val))?;
-                modified.push(uid);
+        self.write_and_persist(|guard| {
+            let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
+            let mut modified = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
+                    rec.perms.set(perm, Some(val))?;
+                    modified.push(uid);
+                }
             }
-        }
-        if !modified.is_empty() {
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(modified)
+            let dirty = !modified.is_empty();
+            Ok((modified, dirty))
+        })
     }
 
     /// Bulk-applies a [`RolePreset`] to a [`BulkTarget`], never touching the owner.
     pub fn bulk_apply_preset(&self, target: BulkTarget, preset: RolePreset) -> Result<Vec<i64>> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
-        let mut modified = Vec::with_capacity(uids.len());
-        for uid in uids {
-            if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
-                rec.perms = preset.perms();
-                modified.push(uid);
+        self.write_and_persist(|guard| {
+            let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
+            let mut modified = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
+                    rec.perms = preset.perms();
+                    modified.push(uid);
+                }
             }
-        }
-        if !modified.is_empty() {
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(modified)
+            let dirty = !modified.is_empty();
+            Ok((modified, dirty))
+        })
     }
 
     /// Bulk-changes non-owner [`RoleTier`] (`User` or `Admin`), optionally applying tier defaults.
@@ -1318,30 +1271,25 @@ impl AclStore {
                 "Cannot assign owner tier in bulk".into(),
             ));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
-        let mut modified = Vec::with_capacity(uids.len());
-        for uid in uids {
-            if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
-                rec.role = tier.as_str().to_string();
-                if apply_defaults {
-                    rec.perms = match tier {
-                        RoleTier::Admin => Perms::admin_default(),
-                        RoleTier::User => Perms::user_default(),
-                        RoleTier::Owner => Perms::owner(),
-                    };
+        self.write_and_persist(|guard| {
+            let uids = resolve_bulk_targets_locked(&guard.data, &self.owner_ids, target);
+            let mut modified = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(rec) = guard.data.users.get_mut(&uid.to_string()) {
+                    rec.role = tier.as_str().to_string();
+                    if apply_defaults {
+                        rec.perms = match tier {
+                            RoleTier::Admin => Perms::admin_default(),
+                            RoleTier::User => Perms::user_default(),
+                            RoleTier::Owner => Perms::owner(),
+                        };
+                    }
+                    modified.push(uid);
                 }
-                modified.push(uid);
             }
-        }
-        if !modified.is_empty() {
-            atomic_write_json(&self.path, &guard.data, true)?;
-        }
-        Ok(modified)
+            let dirty = !modified.is_empty();
+            Ok((modified, dirty))
+        })
     }
 
     /// Creates a new pending MCP request, evicting resolved-oldest entries first at the 100-item cap.
@@ -1364,51 +1312,49 @@ impl AclStore {
         spec_text: impl Into<String>,
         now: f64,
     ) -> Result<McpRequest> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        while guard.data.mcp_requests.len() >= MAX_MCP_REQUESTS {
-            let victim = guard
-                .data
-                .mcp_requests
-                .iter()
-                .min_by(|(ka, a), (kb, b)| {
-                    let pa = u8::from(a.status == McpRequestStatus::Pending);
-                    let pb = u8::from(b.status == McpRequestStatus::Pending);
-                    pa.cmp(&pb)
-                        .then_with(|| a.created_at.total_cmp(&b.created_at))
-                        .then_with(|| ka.cmp(kb))
-                })
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(k) => {
-                    guard.data.mcp_requests.remove(&k);
+        let user_label = user_label.into();
+        let spec_text = spec_text.into();
+        self.write_and_persist(|guard| {
+            while guard.data.mcp_requests.len() >= MAX_MCP_REQUESTS {
+                let victim = guard
+                    .data
+                    .mcp_requests
+                    .iter()
+                    .min_by(|(ka, a), (kb, b)| {
+                        let pa = u8::from(a.status == McpRequestStatus::Pending);
+                        let pb = u8::from(b.status == McpRequestStatus::Pending);
+                        pa.cmp(&pb)
+                            .then_with(|| a.created_at.total_cmp(&b.created_at))
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(k) => {
+                        guard.data.mcp_requests.remove(&k);
+                    }
+                    None => break,
                 }
-                None => break,
             }
-        }
 
-        let mut req_id = random_req_id();
-        while guard.data.mcp_requests.contains_key(&req_id) {
-            req_id = random_req_id();
-        }
+            let mut req_id = random_req_id();
+            while guard.data.mcp_requests.contains_key(&req_id) {
+                req_id = random_req_id();
+            }
 
-        let req = McpRequest {
-            req_id: req_id.clone(),
-            status: McpRequestStatus::Pending,
-            uid,
-            user_label: user_label.into(),
-            chat_id,
-            spec_text: spec_text.into(),
-            created_at: now,
-            resolved_by: None,
-            resolved_at: None,
-        };
-        guard.data.mcp_requests.insert(req_id, req.clone());
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(req)
+            let req = McpRequest {
+                req_id: req_id.clone(),
+                status: McpRequestStatus::Pending,
+                uid,
+                user_label,
+                chat_id,
+                spec_text,
+                created_at: now,
+                resolved_by: None,
+                resolved_at: None,
+            };
+            guard.data.mcp_requests.insert(req_id, req.clone());
+            Ok((req, true))
+        })
     }
 
     /// Looks up an MCP request by ID.
@@ -1445,26 +1391,21 @@ impl AclStore {
         by_uid: i64,
         now: f64,
     ) -> Result<Option<McpRequest>> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-
-        let Some(req) = guard.data.mcp_requests.get_mut(req_id) else {
-            return Ok(None);
-        };
-        if req.status != McpRequestStatus::Pending {
-            return Ok(None);
-        }
-        req.status = match decision {
-            McpDecision::Approved => McpRequestStatus::Approved,
-            McpDecision::Rejected => McpRequestStatus::Rejected,
-        };
-        req.resolved_by = Some(by_uid);
-        req.resolved_at = Some(now);
-        let snapshot = req.clone();
-        atomic_write_json(&self.path, &guard.data, true)?;
-        Ok(Some(snapshot))
+        self.write_and_persist(|guard| {
+            let Some(req) = guard.data.mcp_requests.get_mut(req_id) else {
+                return Ok((None, false));
+            };
+            if req.status != McpRequestStatus::Pending {
+                return Ok((None, false));
+            }
+            req.status = match decision {
+                McpDecision::Approved => McpRequestStatus::Approved,
+                McpDecision::Rejected => McpRequestStatus::Rejected,
+            };
+            req.resolved_by = Some(by_uid);
+            req.resolved_at = Some(now);
+            Ok((Some(req.clone()), true))
+        })
     }
 }
 

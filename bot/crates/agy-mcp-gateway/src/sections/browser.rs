@@ -693,9 +693,10 @@ const MAX_BROWSER_STDERR_BYTES: usize = 256 * 1024;
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut out = Vec::new();
+    let mut overflowed = false;
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -705,9 +706,14 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
         if out.len() < max_bytes {
             let take = n.min(max_bytes - out.len());
             out.extend_from_slice(&chunk[..take]);
+            if take < n {
+                overflowed = true;
+            }
+        } else {
+            overflowed = true;
         }
     }
-    Ok(out)
+    Ok((out, overflowed))
 }
 
 async fn run_cmd_bounded(
@@ -734,44 +740,54 @@ async fn run_cmd_bounded(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let run_fut = async {
-        let stdout_task = tokio::spawn(async move {
-            match stdout_pipe {
-                Some(r) => read_pipe_capped(r, MAX_BROWSER_STDOUT_BYTES).await,
-                None => Ok(Vec::new()),
-            }
-        });
-        let stderr_task = tokio::spawn(async move {
-            match stderr_pipe {
-                Some(r) => read_pipe_capped(r, MAX_BROWSER_STDERR_BYTES).await,
-                None => Ok(Vec::new()),
-            }
-        });
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("Browser execution failed: {e}"))?;
-        let stdout = stdout_task
-            .await
-            .map_err(|e| format!("Browser stdout task failed: {e}"))?
-            .map_err(|e| format!("Browser stdout read failed: {e}"))?;
-        let stderr = stderr_task
-            .await
-            .map_err(|e| format!("Browser stderr task failed: {e}"))?
-            .map_err(|e| format!("Browser stderr read failed: {e}"))?;
-        Ok::<_, String>((status, stdout, stderr))
-    };
+    let mut stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(r) => read_pipe_capped(r, MAX_BROWSER_STDOUT_BYTES).await,
+            None => Ok((Vec::new(), false)),
+        }
+    });
+    let mut stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(r) => read_pipe_capped(r, MAX_BROWSER_STDERR_BYTES).await,
+            None => Ok((Vec::new(), false)),
+        }
+    });
 
-    let (status, stdout, stderr) = match tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut).await {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(res) => {
+            // Disarm IMMEDIATELY after reaping so a reused PGID can never be signaled
+            // while draining stdout/stderr pipes.
             pg_guard.disarm();
-            res?
+            res.map_err(|e| format!("Browser execution failed: {e}"))?
         }
         Err(_) => {
             drop(pg_guard);
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Err(format!("Browser command timed out after {timeout_secs}s"));
+        }
+    };
+
+    let (stdout, stdout_overflowed) = match tokio::time::timeout_at(deadline, &mut stdout_task).await {
+        Ok(res) => res
+            .map_err(|e| format!("Browser stdout task failed: {e}"))?
+            .map_err(|e| format!("Browser stdout read failed: {e}"))?,
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(format!("Browser stdout drain timed out after {timeout_secs}s"));
+        }
+    };
+    let (stderr, _stderr_overflowed) = match tokio::time::timeout_at(deadline, &mut stderr_task).await {
+        Ok(res) => res
+            .map_err(|e| format!("Browser stderr task failed: {e}"))?
+            .map_err(|e| format!("Browser stderr read failed: {e}"))?,
+        Err(_) => {
+            stderr_task.abort();
+            return Err(format!("Browser stderr drain timed out after {timeout_secs}s"));
         }
     };
 
@@ -783,6 +799,11 @@ async fn run_cmd_bounded(
             status.code(),
             stderr_s.trim(),
             stdout_s.trim()
+        ));
+    }
+    if stdout_overflowed {
+        return Err(format!(
+            "Browser output exceeded maximum allowed size ({MAX_BROWSER_STDOUT_BYTES} bytes)"
         ));
     }
     Ok(stdout)

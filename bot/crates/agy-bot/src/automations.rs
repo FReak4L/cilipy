@@ -64,6 +64,7 @@ pub struct AutoStore {
     path: PathBuf,
     data: Mutex<AutoFile>,
     save_lock: Mutex<()>,
+    pending_save: std::sync::atomic::AtomicBool,
 }
 
 static STORES: OnceLock<DashMap<PathBuf, Arc<AutoStore>>> = OnceLock::new();
@@ -78,6 +79,7 @@ impl AutoStore {
             path,
             data: Mutex::new(data),
             save_lock: Mutex::new(()),
+            pending_save: std::sync::atomic::AtomicBool::new(false),
         }
     }
     pub fn list(&self) -> Vec<Automation> {
@@ -89,13 +91,18 @@ impl AutoStore {
     pub fn mutate<R>(&self, f: impl FnOnce(&mut Vec<Automation>) -> R) -> R {
         self.mutate_if_dirty(|v| (f(v), true))
     }
-    /// Mutates automations under `self.data`, then drops the in-memory lock before persisting
-    /// to disk ONLY when `dirty` is true (prevents idle 20s fsync churn and reader stalls).
+    /// Acquires `save_lock` BEFORE mutating `self.data` so snapshots are persisted in strict
+    /// mutation order, while releasing `self.data` before disk I/O so readers never stall on
+    /// `fsync`. Retains `pending_save` if a disk write fails so subsequent ticks retry.
     pub fn mutate_if_dirty<R>(&self, f: impl FnOnce(&mut Vec<Automation>) -> (R, bool)) -> R {
+        use std::sync::atomic::Ordering;
+        let _persist = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (r, payload) = {
             let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let (r, dirty) = f(&mut g.items);
-            let payload = if dirty {
+            let need_save = dirty || self.pending_save.load(Ordering::Acquire);
+            let payload = if need_save {
+                self.pending_save.store(true, Ordering::Release);
                 Some(serde_json::to_vec_pretty(&*g).unwrap_or_default())
             } else {
                 None
@@ -103,9 +110,9 @@ impl AutoStore {
             (r, payload)
         };
         if let Some(bytes) = payload {
-            let _persist = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = agy_core::atomic::atomic_write_bytes(&self.path, &bytes, 0o600) {
-                warn!(error = %e, "automations.json write failed");
+            match agy_core::atomic::atomic_write_bytes(&self.path, &bytes, 0o600) {
+                Ok(()) => self.pending_save.store(false, Ordering::Release),
+                Err(e) => warn!(error = %e, "automations.json write failed; retaining pending_save"),
             }
         }
         r

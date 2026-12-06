@@ -646,30 +646,13 @@ pub async fn repo_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     git(cwd, &["rev-parse", "--show-toplevel"]).await.map(|s| std::path::PathBuf::from(s.trim())).filter(|p| p.is_dir())
 }
 
-const MAX_FULL_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
 fn file_hash(p: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     use std::io::Read;
 
-    let Ok(meta) = std::fs::metadata(p) else {
-        return 1; // deleted / unreadable
-    };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let len = meta.len();
-    len.hash(&mut h);
-    if len > MAX_FULL_HASH_FILE_BYTES {
-        // Avoid reading huge untracked binaries/archives into RAM; hash (len, mtime_ns).
-        if let Ok(mtime) = meta
-            .modified()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            mtime.as_nanos().hash(&mut h);
-        }
-        return h.finish() | 2;
-    }
     match std::fs::File::open(p) {
         Ok(mut f) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
             let mut buf = [0u8; 64 * 1024];
             loop {
                 match f.read(&mut buf) {

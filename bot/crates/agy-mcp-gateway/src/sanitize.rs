@@ -76,16 +76,19 @@ pub fn is_forbidden_path(raw: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
+    // Check BOTH the original slash-unified string and its lexically normalized form so `..`
+    // resolution can never erase an embedded forbidden path (e.g. `/etc/agy-telegram/bot.env/../x`).
+    let slash_unified = lower.replace('\\', "/");
     let normalized = lexical_normalize_paths(&lower);
     if FORBIDDEN_PATH_FRAGMENTS
         .iter()
-        .any(|frag| normalized.contains(frag))
+        .any(|frag| slash_unified.contains(frag) || normalized.contains(frag))
     {
         return true;
     }
-    // Only probe filesystem canonicalization on plausible short single-line path strings
-    // (avoids blocking syscalls on multi-KB prompts/code blobs inside async tool calls).
-    if trimmed.len() <= 4096 && !trimmed.contains('\n') && !trimmed.contains('\r') {
+    // Probe filesystem canonicalization for any path within Linux PATH_MAX (4096 bytes),
+    // skipping only multi-KB blobs that cannot be valid filesystem paths anyway.
+    if trimmed.len() <= 4096 {
         if let Ok(canon) = std::fs::canonicalize(Path::new(trimmed)) {
             let canon_s = canon.to_string_lossy().to_ascii_lowercase();
             if FORBIDDEN_PATH_FRAGMENTS
@@ -192,6 +195,7 @@ mod tests {
         assert!(is_forbidden_path("/etc//agy-telegram/bot.env"));
         assert!(is_forbidden_path("/etc/./agy-telegram/bot.env"));
         assert!(is_forbidden_path("/etc/foo/../agy-telegram/bot.env"));
+        assert!(is_forbidden_path("/etc/agy-telegram/bot.env/../safe"));
         assert!(is_forbidden_path("open(\"/etc//agy-telegram/bot.env\")"));
         assert!(is_forbidden_path("/root/.ssh/id_ed25519"));
         assert!(!is_forbidden_path("/root/agy-workspace/src/main.rs"));

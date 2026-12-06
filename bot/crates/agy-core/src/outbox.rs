@@ -98,11 +98,7 @@ impl OutQueue {
         })
     }
 
-    fn persist_snapshot(&self, snapshot: &[OutboxItem]) -> Result<()> {
-        let _persist = self
-            .save_lock
-            .lock()
-            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+    fn persist_while_holding_save_lock(&self, snapshot: &[OutboxItem]) -> Result<()> {
         atomic_write_json(&self.path, snapshot, false)
     }
 
@@ -140,6 +136,10 @@ impl OutQueue {
             _ => dedupe_key(chat, &text),
         };
 
+        let _persist = self
+            .save_lock
+            .lock()
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
         let snapshot = {
             let mut guard = self
                 .items
@@ -167,7 +167,7 @@ impl OutQueue {
             });
             guard.clone()
         };
-        self.persist_snapshot(&snapshot)?;
+        self.persist_while_holding_save_lock(&snapshot)?;
         Ok(resolved_key)
     }
 
@@ -178,35 +178,55 @@ impl OutQueue {
 
     /// Deterministic timestamp variant of [`Self::due`].
     pub fn due_at(&self, now: f64) -> Result<Vec<OutboxItem>> {
-        let mut guard = self
-            .items
+        let _persist = self
+            .save_lock
             .lock()
-            .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+        let (due_items, snapshot) = {
+            let mut guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
 
-        let before = guard.len();
-        guard.retain(|i| (now - i.ts) < self.max_age_secs);
-        if guard.len() != before {
-            atomic_write_json(&self.path, &*guard, false)?;
+            let before = guard.len();
+            guard.retain(|i| (now - i.ts) < self.max_age_secs);
+            let snapshot = if guard.len() != before {
+                Some(guard.clone())
+            } else {
+                None
+            };
+            let due_items = guard
+                .iter()
+                .filter(|i| i.next <= now)
+                .cloned()
+                .collect();
+            (due_items, snapshot)
+        };
+        if let Some(ref snap) = snapshot {
+            self.persist_while_holding_save_lock(snap)?;
         }
-
-        Ok(guard
-            .iter()
-            .filter(|i| i.next <= now)
-            .cloned()
-            .collect())
+        Ok(due_items)
     }
 
     /// Marks `key` delivered and removes it from persistent storage.
     pub fn done(&self, key: &str) -> Result<bool> {
-        let mut guard = self
-            .items
+        let _persist = self
+            .save_lock
             .lock()
-            .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-        let before = guard.len();
-        guard.retain(|i| i.key != key);
-        let removed = guard.len() != before;
-        if removed {
-            atomic_write_json(&self.path, &*guard, false)?;
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+        let (removed, snapshot) = {
+            let mut guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            let before = guard.len();
+            guard.retain(|i| i.key != key);
+            let removed = guard.len() != before;
+            let snapshot = if removed { Some(guard.clone()) } else { None };
+            (removed, snapshot)
+        };
+        if let Some(ref snap) = snapshot {
+            self.persist_while_holding_save_lock(snap)?;
         }
         Ok(removed)
     }
@@ -218,20 +238,28 @@ impl OutQueue {
 
     /// Deterministic timestamp variant of [`Self::failed`].
     pub fn failed_at(&self, key: &str, now: f64) -> Result<bool> {
-        let mut guard = self
-            .items
+        let _persist = self
+            .save_lock
             .lock()
-            .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-        let mut updated = false;
-        for item in guard.iter_mut() {
-            if item.key == key {
-                item.tries = item.tries.saturating_add(1);
-                item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
-                updated = true;
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+        let (updated, snapshot) = {
+            let mut guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            let mut updated = false;
+            for item in guard.iter_mut() {
+                if item.key == key {
+                    item.tries = item.tries.saturating_add(1);
+                    item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
+                    updated = true;
+                }
             }
-        }
-        if updated {
-            atomic_write_json(&self.path, &*guard, false)?;
+            let snapshot = if updated { Some(guard.clone()) } else { None };
+            (updated, snapshot)
+        };
+        if let Some(ref snap) = snapshot {
+            self.persist_while_holding_save_lock(snap)?;
         }
         Ok(updated)
     }
