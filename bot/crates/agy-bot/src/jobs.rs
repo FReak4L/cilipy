@@ -2559,7 +2559,7 @@ impl JobManager {
                     return Ok(());
                 }
             }
-            let acct: Option<Account> = match pool.as_ref() {
+            let mut acct: Option<Account> = match pool.as_ref() {
                 Some(p) => {
                     let mut picked = pinned_account
                         .as_deref()
@@ -2791,7 +2791,7 @@ impl JobManager {
             }
             // The account must offer the user's model; otherwise release the global execution slot
             // while waiting up to 600s for the user's pick so peer owners are never starved!
-            if let (Some(_), Some(a)) = (pool.as_ref(), acct.as_ref()) {
+            if let (Some(_), Some(a)) = (pool.as_ref(), acct.as_mut()) {
                 if is_agy {
                     let ent = Arc::clone(&active_entry);
                     let stop = move || ent.stop_requested.load(Ordering::SeqCst);
@@ -2869,7 +2869,8 @@ impl JobManager {
                                     self.account_proxy_allowed(cand)
                                 });
                             }
-                            if re_picked.is_some() {
+                            if let Some(fresh_a) = re_picked {
+                                *a = fresh_a;
                                 inflight = Some(InFlightGuard(
                                     Arc::clone(p),
                                     a.id.clone(),

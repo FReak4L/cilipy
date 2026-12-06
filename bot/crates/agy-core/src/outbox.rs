@@ -83,6 +83,7 @@ pub struct OutQueue {
     items: Mutex<Vec<OutboxItem>>,
     save_lock: Mutex<()>,
     next_instance_id: std::sync::atomic::AtomicU64,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 impl OutQueue {
@@ -92,15 +93,21 @@ impl OutQueue {
     }
 
     /// Opens `outqueue.json` with a custom maximum item age in seconds.
-    /// Trims oversized legacy queues above `MAX_OUTBOX_ITEMS` and persists the trimmed snapshot.
+    /// Prunes expired legacy items before trimming above `MAX_OUTBOX_ITEMS`; a failed migration
+    /// rewrite is logged and marked `dirty` for retry rather than aborting startup.
     pub fn open_with_max_age(path: impl Into<PathBuf>, max_age_secs: f64) -> Result<Self> {
         let path = path.into();
         let mut items = load_items(&path)?;
-        let mut trimmed = false;
+        let mut changed = false;
         if items.len() > MAX_OUTBOX_ITEMS {
-            let drop_n = items.len() - MAX_OUTBOX_ITEMS;
-            items.drain(0..drop_n);
-            trimmed = true;
+            let before = items.len();
+            let now = now_secs();
+            items.retain(|i| (now - i.ts) < max_age_secs);
+            if items.len() > MAX_OUTBOX_ITEMS {
+                let drop_n = items.len() - MAX_OUTBOX_ITEMS;
+                items.drain(0..drop_n);
+            }
+            changed = items.len() != before;
         }
         let mut next_id = items.iter().map(|i| i.instance_id).max().unwrap_or(0).saturating_add(1);
         for item in &mut items {
@@ -109,8 +116,12 @@ impl OutQueue {
                 next_id = next_id.saturating_add(1);
             }
         }
-        if trimmed {
-            atomic_write_json(&path, &items, false)?;
+        let mut needs_retry_save = false;
+        if changed {
+            if let Err(e) = atomic_write_json(&path, &items, false) {
+                warn!(error = %e, path = %path.display(), "legacy outbox trim persist failed; will retry");
+                needs_retry_save = true;
+            }
         }
         Ok(Self {
             path,
@@ -118,11 +129,22 @@ impl OutQueue {
             items: Mutex::new(items),
             save_lock: Mutex::new(()),
             next_instance_id: std::sync::atomic::AtomicU64::new(next_id),
+            dirty: std::sync::atomic::AtomicBool::new(needs_retry_save),
         })
     }
 
     fn persist_while_holding_save_lock(&self, snapshot: &[OutboxItem]) -> Result<()> {
         atomic_write_json(&self.path, snapshot, false)
+    }
+
+    fn is_instance_queued(&self, key: &str, instance_id: u64) -> bool {
+        match self.items.lock() {
+            Ok(g) => g.iter().any(|i| i.key == key && i.instance_id == instance_id),
+            Err(p) => p
+                .into_inner()
+                .iter()
+                .any(|i| i.key == key && i.instance_id == instance_id),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -198,6 +220,7 @@ impl OutQueue {
         });
         // Persist BEFORE publishing to `self.items` so a failed write leaves queued items intact.
         self.persist_while_holding_save_lock(&candidate)?;
+        self.dirty.store(false, std::sync::atomic::Ordering::Release);
         {
             let mut guard = self
                 .items
@@ -214,33 +237,43 @@ impl OutQueue {
     }
 
     /// Deterministic timestamp variant of [`Self::due`].
+    /// Applies expiry cleanup in memory and tracks failed prune writes as `dirty` so cleanup
+    /// persistence errors never block live due deliveries.
     pub fn due_at(&self, now: f64) -> Result<Vec<OutboxItem>> {
+        use std::sync::atomic::Ordering;
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let mut candidate = {
-            let guard = self
-                .items
-                .lock()
-                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            guard.clone()
-        };
-
-        let before = candidate.len();
-        candidate.retain(|i| (now - i.ts) < self.max_age_secs);
-        if candidate.len() != before {
-            self.persist_while_holding_save_lock(&candidate)?;
+        let (due_items, snapshot, need_save) = {
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            *guard = candidate.clone();
+            let before = guard.len();
+            guard.retain(|i| (now - i.ts) < self.max_age_secs);
+            let pruned = guard.len() != before;
+            let need_save = pruned || self.dirty.load(Ordering::Acquire);
+            let snapshot = if need_save { Some(guard.clone()) } else { None };
+            let due_items = guard
+                .iter()
+                .filter(|i| i.next <= now)
+                .cloned()
+                .collect();
+            (due_items, snapshot, need_save)
+        };
+        if need_save {
+            if let Some(ref snap) = snapshot {
+                match self.persist_while_holding_save_lock(snap) {
+                    Ok(()) => self.dirty.store(false, Ordering::Release),
+                    Err(e) => {
+                        self.dirty.store(true, Ordering::Release);
+                        warn!(error = %e, "outbox expiry/pending persist failed; continuing delivery");
+                    }
+                }
+            }
         }
-        Ok(candidate
-            .into_iter()
-            .filter(|i| i.next <= now)
-            .collect())
+        Ok(due_items)
     }
 
     /// Marks `key` delivered and removes it from persistent storage.
@@ -253,27 +286,33 @@ impl OutQueue {
     }
 
     fn done_matching(&self, key: &str, instance_id: Option<u64>) -> Result<bool> {
+        use std::sync::atomic::Ordering;
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let mut candidate = {
-            let guard = self
-                .items
-                .lock()
-                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            guard.clone()
-        };
-        let before = candidate.len();
-        candidate.retain(|i| !(i.key == key && instance_id.is_none_or(|id| i.instance_id == id)));
-        let removed = candidate.len() != before;
-        if removed {
-            self.persist_while_holding_save_lock(&candidate)?;
+        let (removed, snapshot) = {
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            *guard = candidate;
+            let before = guard.len();
+            guard.retain(|i| !(i.key == key && instance_id.is_none_or(|id| i.instance_id == id)));
+            let removed = guard.len() != before;
+            let need_save = removed || self.dirty.load(Ordering::Acquire);
+            let snapshot = if need_save { Some(guard.clone()) } else { None };
+            (removed, snapshot)
+        };
+        if let Some(ref snap) = snapshot {
+            match self.persist_while_holding_save_lock(snap) {
+                Ok(()) => self.dirty.store(false, Ordering::Release),
+                Err(e) => {
+                    // Keep the in-memory removal active and mark `dirty` so a delivered message
+                    // is never re-sent while persistence retries on the next flush.
+                    self.dirty.store(true, Ordering::Release);
+                    warn!(error = %e, "outbox done persist failed; keeping removal in memory and retrying later");
+                }
+            }
         }
         Ok(removed)
     }
@@ -293,38 +332,45 @@ impl OutQueue {
     }
 
     fn failed_matching_at(&self, key: &str, instance_id: Option<u64>, now: f64) -> Result<bool> {
+        use std::sync::atomic::Ordering;
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let mut candidate = {
-            let guard = self
-                .items
-                .lock()
-                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            guard.clone()
-        };
-        let mut updated = false;
-        for item in &mut candidate {
-            if item.key == key && instance_id.is_none_or(|id| item.instance_id == id) {
-                item.tries = item.tries.saturating_add(1);
-                item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
-                updated = true;
-            }
-        }
-        if updated {
-            self.persist_while_holding_save_lock(&candidate)?;
+        let (updated, snapshot) = {
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            *guard = candidate;
+            let mut updated = false;
+            for item in guard.iter_mut() {
+                if item.key == key && instance_id.is_none_or(|id| item.instance_id == id) {
+                    item.tries = item.tries.saturating_add(1);
+                    item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
+                    updated = true;
+                }
+            }
+            let need_save = updated || self.dirty.load(Ordering::Acquire);
+            let snapshot = if need_save { Some(guard.clone()) } else { None };
+            (updated, snapshot)
+        };
+        if let Some(ref snap) = snapshot {
+            match self.persist_while_holding_save_lock(snap) {
+                Ok(()) => self.dirty.store(false, Ordering::Release),
+                Err(e) => {
+                    // Keep the in-memory backoff deadline active and mark `dirty` so later chats
+                    // are not blocked and this item honors its backoff window.
+                    self.dirty.store(true, Ordering::Release);
+                    warn!(error = %e, "outbox backoff persist failed; honoring in-memory backoff and retrying later");
+                }
+            }
         }
         Ok(updated)
     }
 
     /// Attempts delivery of all due items via `sender`, never holding the mutex across `.await`.
-    /// Delivery outcomes match each item's `instance_id` so evicted entries never affect newer replacements.
+    /// Verifies each instance is still queued before sending and matches delivery outcomes by
+    /// `instance_id` so evicted entries never affect newer replacements.
     /// Returns `(delivered_count, failed_count)`.
     pub async fn drain<F, Fut>(&self, mut sender: F) -> Result<(usize, usize)>
     where
@@ -335,6 +381,9 @@ impl OutQueue {
         let mut ok_count = 0usize;
         let mut fail_count = 0usize;
         for item in due_items {
+            if !self.is_instance_queued(&item.key, item.instance_id) {
+                continue;
+            }
             if sender(item.clone()).await {
                 self.done_instance(&item.key, item.instance_id)?;
                 ok_count += 1;
