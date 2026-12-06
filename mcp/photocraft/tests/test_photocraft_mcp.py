@@ -217,6 +217,58 @@ class TestSyncMcpConfig(unittest.TestCase):
         self.assertNotIn("photocraft", data_after["mcpServers"])
         self.assertIn("existing-server", data_after["mcpServers"])
 
+    def test_explicit_config_symlink_updates_target_not_link(self) -> None:
+        link_path = self.tmp_path / "mcp_link.json"
+        link_path.symlink_to(self.cfg_path)
+        entry = sync_mcp_config.build_server_entry(
+            launcher="/opt/launcher.sh",
+            binary="/opt/photocraft-cli",
+            read_root="/tmp/ws",
+            write_root="/tmp/ws",
+        )
+        status = sync_mcp_config.update_config_file(link_path, entry)
+        self.assertEqual(status, "updated")
+        self.assertTrue(link_path.is_symlink(), "Symlink must not be replaced by a regular file")
+        self.assertEqual(link_path.resolve(), self.cfg_path.resolve())
+        target_data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(target_data["mcpServers"]["photocraft"], entry)
+
+    def test_two_phase_validation_aborts_before_writing_any_file(self) -> None:
+        bad_cfg = self.tmp_path / "broken.json"
+        bad_cfg.write_text("{invalid json", encoding="utf-8")
+        before = self.cfg_path.read_text(encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            sync_mcp_config.main(
+                [
+                    "--config",
+                    str(self.cfg_path),
+                    "--config",
+                    str(bad_cfg),
+                    "--launcher",
+                    "/opt/launcher.sh",
+                ]
+            )
+        self.assertEqual(self.cfg_path.read_text(encoding="utf-8"), before)
+
+    def test_gpg_validsig_awk_binding_in_installer(self) -> None:
+        install_src = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertIn("--status-fd 3", install_src)
+        self.assertIn("VALIDSIG", install_src)
+        awk_prog = '$1=="[GNUPG:]" && $2=="VALIDSIG" { print (NF >= 12 && $12 != "" ? $12 : $3); exit }'
+        pinned = "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
+        subkey_line = (
+            f"[GNUPG:] VALIDSIG 568DC1F68F8FAECC797F3C7B006DAF6BB0EF334E "
+            f"2026-12-06 1764984151 0 4 0 22 8 00 {pinned}\n"
+        )
+        rogue_line = (
+            "[GNUPG:] VALIDSIG AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+            "2026-12-06 1764984151 0 4 0 22 8 00 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n"
+        )
+        res_ok = subprocess.run(["awk", awk_prog], input=subkey_line, capture_output=True, text=True, check=True)
+        self.assertEqual(res_ok.stdout.strip(), pinned)
+        res_rogue = subprocess.run(["awk", awk_prog], input=rogue_line, capture_output=True, text=True, check=True)
+        self.assertNotEqual(res_rogue.stdout.strip(), pinned)
+
     def test_example_json_schema(self) -> None:
         payload = json.loads(EXAMPLE_JSON.read_text(encoding="utf-8"))
         self.assertIn("mcpServers", payload)

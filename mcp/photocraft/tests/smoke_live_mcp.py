@@ -2,44 +2,85 @@
 """Live end-to-end smoke test for the headless Photocraft MCP server.
 
 Verifies against the real `photocraft-cli` binary through `photocraft-mcp-launcher.sh`:
-1. Clean JSON-RPC stdio handshake (`initialize` -> `notifications/initialized`).
-2. `tools/list` exposes core Photocraft MCP tools (`command_list`, `command_run`, `doc_inspect`, `doc_export`).
-3. `command_list` returns executable commands.
-4. `doc_export` (or `render_preview`) produces a valid PNG inside the allowed write root.
-5. Negative security test: reading/exporting outside the configured sandbox root is DENIED.
+1. Clean JSON-RPC stdio handshake (`initialize` -> `notifications/initialized`) with bounded timeouts.
+2. `tools/list` exposes core Photocraft MCP tools (`command_list`, `command_run`, `doc_new`, `doc_inspect`, `doc_export`).
+3. `command_list`, `doc_new`, `doc_inspect`, and `doc_export` produce a valid PNG inside the allowed write root.
+4. Inside-root `doc_open` positive control opens the valid PNG successfully.
+5. Negative security tests: out-of-root `doc_export` and out-of-root `doc_open` (on a valid PNG)
+   both return Photocraft's explicit `automation path rejected` sandbox denial error.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import selectors
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 MCP_DIR = Path(__file__).resolve().parent.parent
 LAUNCHER_SH = MCP_DIR / "photocraft-mcp-launcher.sh"
+DEFAULT_TIMEOUT_SEC = float(os.environ.get("PHOTOCRAFT_SMOKE_TIMEOUT", "30"))
 
 
 class StdioMcpClient:
-    def __init__(self, cmd: list[str], env: dict[str, str]) -> None:
+    def __init__(self, cmd: list[str], env: dict[str, str], timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> None:
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            text=True,
-            bufsize=1,
         )
+        self.timeout_sec = timeout_sec
         self._req_id = 0
+        self._buf = bytearray()
 
     def send(self, payload: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(payload) + "\n")
+        raw = (json.dumps(payload) + "\n").encode("utf-8")
+        self.proc.stdin.write(raw)
         self.proc.stdin.flush()
+
+    def _read_line_with_deadline(self, deadline: float) -> str:
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        try:
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(self._buf[:nl])
+                    del self._buf[: nl + 1]
+                    return line.decode("utf-8")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {self.timeout_sec:.1f}s waiting for MCP response"
+                    )
+
+                events = sel.select(timeout=remaining)
+                if not events:
+                    raise TimeoutError(
+                        f"Timed out after {self.timeout_sec:.1f}s waiting for MCP response"
+                    )
+
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    err = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+                    raise RuntimeError(
+                        f"MCP server closed stdout prematurely (rc={self.proc.poll()}). stderr:\n{err}"
+                    )
+                self._buf.extend(chunk)
+        finally:
+            sel.close()
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self._req_id += 1
@@ -48,13 +89,9 @@ class StdioMcpClient:
         if params is not None:
             msg["params"] = params
         self.send(msg)
-        assert self.proc.stdout is not None
+        deadline = time.monotonic() + self.timeout_sec
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                err = self.proc.stderr.read() if self.proc.stderr else ""
-                raise RuntimeError(f"MCP server closed stdout prematurely (rc={self.proc.poll()}). stderr:\n{err}")
-            line = line.strip()
+            line = self._read_line_with_deadline(deadline).strip()
             if not line:
                 continue
             resp = json.loads(line)
@@ -72,7 +109,16 @@ class StdioMcpClient:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=3)
-        return self.proc.stderr.read() if self.proc.stderr else ""
+        if self.proc.stderr:
+            return self.proc.stderr.read().decode("utf-8", errors="replace")
+        return ""
+
+
+def _extract_tool_text(resp: dict[str, Any]) -> str:
+    content = resp.get("result", {}).get("content", [])
+    return "\n".join(
+        item.get("text", "") for item in content if isinstance(item, dict)
+    )
 
 
 def main() -> int:
@@ -81,7 +127,6 @@ def main() -> int:
         print(f"FAIL: photocraft-cli not executable at {photocraft_bin}", file=sys.stderr)
         return 1
 
-    # Use an isolated temporary workspace under /tmp (never touching system dirs)
     with tempfile.TemporaryDirectory(prefix="photocraft-live-smoke.") as td:
         ws = Path(td) / "ws"
         ws.mkdir()
@@ -114,7 +159,7 @@ def main() -> int:
             tool_names = sorted(t["name"] for t in tools_resp["result"].get("tools", []))
             print(f"[PASS] tools/list ({len(tool_names)} tools): {tool_names}")
 
-            for required in ("command_list", "command_run", "doc_new", "doc_inspect", "doc_export"):
+            for required in ("command_list", "command_run", "doc_new", "doc_inspect", "doc_open", "doc_export"):
                 if required not in tool_names:
                     raise RuntimeError(f"Missing expected MCP tool: {required}")
 
@@ -165,36 +210,49 @@ def main() -> int:
                 raise RuntimeError(f"Exported file is not valid PNG (magic={magic!r})")
             print(f"[PASS] doc_export valid PNG ({out_png.stat().st_size} bytes)")
 
-            # Negative sandbox security test: attempt export outside write root
+            # Positive read-root control: open the valid PNG inside the allowed read root
+            open_inside_resp = client.request(
+                "tools/call",
+                {"name": "doc_open", "arguments": {"path": str(out_png)}},
+            )
+            if "error" in open_inside_resp or open_inside_resp.get("result", {}).get("isError"):
+                raise RuntimeError(f"Inside-root doc_open control failed: {open_inside_resp}")
+            print("[PASS] positive control: inside-root doc_open succeeded on valid PNG")
+
+            # Negative write-root sandbox test: assert explicit sandbox rejection error
             escape_path = Path(td) / "escaped.png"
             escape_resp = client.request(
                 "tools/call",
                 {"name": "doc_export", "arguments": {"path": str(escape_path), "format": "png"}},
             )
-            escaped_blocked = (
-                "error" in escape_resp
-                or bool(escape_resp.get("result", {}).get("isError"))
-            )
-            if not escaped_blocked or escape_path.exists():
+            escape_text = _extract_tool_text(escape_resp).lower()
+            if (
+                not escape_resp.get("result", {}).get("isError")
+                or "automation path rejected" not in escape_text
+                or escape_path.exists()
+            ):
                 raise RuntimeError(
-                    f"SECURITY FAIL: out-of-root export was NOT blocked! resp={escape_resp}"
+                    f"SECURITY FAIL: out-of-root export was not rejected by sandbox! resp={escape_resp}"
                 )
-            print("[PASS] negative sandbox test: out-of-root doc_export DENIED")
+            print("[PASS] negative sandbox test: out-of-root doc_export rejected with explicit sandbox error")
 
-            # Negative sandbox security test: attempt read outside read root
+            # Negative read-root sandbox test: copy identical valid PNG outside read root
+            outside_png = Path(td) / "outside-valid.png"
+            shutil.copy2(out_png, outside_png)
             read_escape_resp = client.request(
                 "tools/call",
-                {"name": "doc_open", "arguments": {"path": "/etc/hostname"}},
+                {"name": "doc_open", "arguments": {"path": str(outside_png)}},
             )
-            read_blocked = (
-                "error" in read_escape_resp
-                or bool(read_escape_resp.get("result", {}).get("isError"))
-            )
-            if not read_blocked:
+            read_escape_text = _extract_tool_text(read_escape_resp).lower()
+            if (
+                not read_escape_resp.get("result", {}).get("isError")
+                or "automation path rejected" not in read_escape_text
+                or "read root" not in read_escape_text
+            ):
                 raise RuntimeError(
-                    f"SECURITY FAIL: out-of-root doc_open was NOT blocked! resp={read_escape_resp}"
+                    f"SECURITY FAIL: out-of-root doc_open on valid PNG was not rejected by read-root sandbox! resp={read_escape_resp}"
                 )
-            print("[PASS] negative sandbox test: out-of-root doc_open DENIED")
+            print("[PASS] negative sandbox test: out-of-root doc_open on valid PNG rejected with read-root error")
 
         finally:
             stderr_out = client.close()

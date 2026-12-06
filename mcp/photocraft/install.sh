@@ -173,12 +173,18 @@ if [[ "$SKIP_GPG" -eq 0 ]]; then
   mkdir -p "${WORK_DIR}/gnupg"
   chmod 700 "${WORK_DIR}/gnupg"
   gpg --homedir "${WORK_DIR}/gnupg" --batch --quiet --import "${WORK_DIR}/release-signing-key.asc"
-  if ! gpg --homedir "${WORK_DIR}/gnupg" --fingerprint --with-colons | awk -F: '$1=="fpr" {print $10}' | grep -qx "${PHOTOCRAFT_SIGNING_FPR}"; then
-    echo "Error: signing key fingerprint mismatch (expected ${PHOTOCRAFT_SIGNING_FPR})" >&2
+  GPG_STATUS_FILE="${WORK_DIR}/gpg-status.txt"
+  gpg --homedir "${WORK_DIR}/gnupg" --batch --status-fd 3 \
+    --verify "${WORK_DIR}/SHA256SUMS.txt.asc" "${WORK_DIR}/SHA256SUMS.txt" \
+    3>"${GPG_STATUS_FILE}" >&2
+  # Bind VALIDSIG directly to the pinned primary key fingerprint (CWE-347).
+  # VALIDSIG format: [GNUPG:] VALIDSIG <sig_fpr> <date> <ts> <exp> <ver> <res> <pk_algo> <hash_algo> <class> [primary_fpr]
+  VALIDSIG_PRIMARY="$(awk '$1=="[GNUPG:]" && $2=="VALIDSIG" { print (NF >= 12 && $12 != "" ? $12 : $3); exit }' "${GPG_STATUS_FILE}")"
+  if [[ "$VALIDSIG_PRIMARY" != "${PHOTOCRAFT_SIGNING_FPR}" ]]; then
+    echo "Error: SHA256SUMS.txt.asc was not signed by pinned primary key ${PHOTOCRAFT_SIGNING_FPR} (got: ${VALIDSIG_PRIMARY:-none})" >&2
     exit 1
   fi
-  gpg --homedir "${WORK_DIR}/gnupg" --batch --verify "${WORK_DIR}/SHA256SUMS.txt.asc" "${WORK_DIR}/SHA256SUMS.txt" >&2
-  echo "[1/4] GPG signature verified against pinned key ${PHOTOCRAFT_SIGNING_FPR}." >&2
+  echo "[1/4] GPG VALIDSIG verified against pinned primary key ${PHOTOCRAFT_SIGNING_FPR}." >&2
 fi
 
 EXPECTED_SHA="$(awk -v name="$ASSET_NAME" '$2 == name {print $1}' "${WORK_DIR}/SHA256SUMS.txt")"

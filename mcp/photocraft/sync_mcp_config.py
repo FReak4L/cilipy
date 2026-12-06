@@ -48,12 +48,24 @@ def build_server_entry(
     }
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int) -> None:
+def _atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    mode: int,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
     encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".mcp_config.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, mode)
+        if uid is not None and gid is not None:
+            try:
+                os.fchown(fd, uid, gid)
+            except PermissionError:
+                if os.geteuid() == 0:
+                    raise
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(encoded)
             fh.flush()
@@ -67,6 +79,23 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int) -> None:
         raise
 
 
+def _load_and_validate_config(path: Path) -> tuple[Path, dict[str, Any]]:
+    resolved = path.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError(f"{path}: resolved target {resolved} is not a regular file")
+    raw = resolved.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: root JSON must be an object")
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path}: 'mcpServers' must be a JSON object")
+    return resolved, data
+
+
 def update_config_file(
     path: Path,
     entry: dict[str, Any] | None,
@@ -75,20 +104,11 @@ def update_config_file(
     backup_dir: Path | None = None,
     dry_run: bool = False,
 ) -> str:
-    if not path.is_file():
+    if not path.exists():
         return "missing"
 
-    raw = path.read_text(encoding="utf-8")
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(f"{path}: root JSON must be an object")
-
-    servers = data.get("mcpServers")
-    if servers is None:
-        servers = {}
-        data["mcpServers"] = servers
-    if not isinstance(servers, dict):
-        raise ValueError(f"{path}: 'mcpServers' must be a JSON object")
+    resolved, data = _load_and_validate_config(path)
+    servers = data["mcpServers"]
 
     if remove:
         if SERVER_KEY not in servers:
@@ -105,28 +125,37 @@ def update_config_file(
     if dry_run:
         return f"dry-run:{action}"
 
-    st = path.stat()
+    st = resolved.stat()
     file_mode = stat.S_IMODE(st.st_mode) or 0o600
 
     if backup_dir is not None:
         backup_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(backup_dir, 0o700)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        safe_name = str(path).lstrip("/").replace("/", "__")
+        safe_name = str(resolved).lstrip("/").replace("/", "__")
         dst = backup_dir / f"{safe_name}.{ts}.bak"
-        shutil.copy2(path, dst)
+        shutil.copy2(resolved, dst)
         os.chmod(dst, 0o600)
 
-    _atomic_write_json(path, data, file_mode)
+    _atomic_write_json(resolved, data, file_mode, uid=st.st_uid, gid=st.st_gid)
     return action
 
 
 def discover_targets(explicit: list[str], include_accounts: bool) -> list[Path]:
     if explicit:
-        return [Path(p) for p in explicit]
+        seen: set[Path] = set()
+        targets: list[Path] = []
+        for raw in explicit:
+            p = Path(raw)
+            key = p.resolve() if p.exists() else p
+            if key in seen:
+                continue
+            seen.add(key)
+            targets.append(p)
+        return targets
 
-    seen: set[Path] = set()
-    targets: list[Path] = []
+    seen = set()
+    targets = []
     candidates = list(DEFAULT_TARGETS)
     if include_accounts:
         candidates.extend(sorted(glob.glob(DEFAULT_ACCOUNT_GLOB)))
@@ -160,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print("No target mcp_config.json files found.", file=sys.stderr)
         return 1
+
+    # Two-phase validation: verify every existing target parses cleanly before writing any file.
+    for target in targets:
+        if target.exists():
+            _load_and_validate_config(target)
 
     entry = None if args.remove else build_server_entry(
         launcher=args.launcher,

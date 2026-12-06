@@ -11,7 +11,7 @@ description: Use the headless Photocraft MCP server (`photocraft-cli mcp --headl
 
 - `command_list`: Discover all available editing/filter/layer/type/export commands and their argument schemas before invoking unfamiliar commands.
 - `command_run`: Execute a single Photocraft command against the active headless document.
-- `command_batch`: Run an ordered sequence of commands atomically in one turn (prefer this for multi-step edits to save tool round-trips).
+- `command_batch`: Run an ordered sequence of commands in one turn to save tool round-trips. **Non-atomic:** earlier successful steps remain applied if a later step fails (there is no automatic rollback), so always call `doc_inspect` and check completed steps before retrying a failed batch.
 - `doc_inspect`: Inspect canvas dimensions, color mode, layer tree, masks, effects, and active selection.
 - `render_preview` / `doc_render_preview`: Render a fast preview of the current canvas or document.
 - `doc_new`, `doc_open`, `doc_save`, `doc_export`: Create a new document (`doc_new`, required first in headless mode when not opening an existing file), open `.psd`/`.pcraft`/raster files, save layered projects, and export flattened PNG/JPEG/WebP outputs.

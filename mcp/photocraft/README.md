@@ -28,11 +28,16 @@ python3 tests/smoke_live_mcp.py
 
 - `PHOTOCRAFT_READ_ROOT` and `PHOTOCRAFT_WRITE_ROOT` MUST point to an isolated workspace directory.
 - `photocraft-mcp-launcher.sh` refuses `/`, `/root`, `/etc`, `/var/lib/agy-telegram`, protected stack directories, and credential folders (`.ssh`, `.gemini`, `.config/gh`, `.gnupg`).
+- **Multi-account isolation:** Registering the same read/write root across multiple accounts grants those accounts shared access to that directory. For per-account isolation, pass `--no-accounts` or explicit `--config <path>` with distinct `--read-root` and `--write-root` directories per account.
 - Never commit downloaded `photocraft-cli` binaries or `.tar.gz`/`.deb` archives into Git.
 
 ## Rollback
 
 ```bash
+# Remove the photocraft server key from synced configs:
 python3 ./sync_mcp_config.py --remove
+# To restore a previously customized photocraft entry verbatim, copy back
+# the timestamped .bak file from your --backup-dir instead of --remove.
+
 rm -f "${HOME}/.local/bin/photocraft-cli"
 ```
