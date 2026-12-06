@@ -1,5 +1,24 @@
 # Changelog
 
+## [4.8.0](https://github.com/FReak4L/cilipy/compare/cilipy-v4.7.0...cilipy-v4.8.0) (2026-12-06)
+
+
+### Features
+
+* **mcp:** add Photocraft headless MCP integration and tests ([217b655](https://github.com/FReak4L/cilipy/commit/217b655a3f611088c33f6928b78745d10eecf514))
+* **mcp:** add Photocraft headless MCP integration and tests ([bc962c1](https://github.com/FReak4L/cilipy/commit/bc962c18ec5c305037099a1b7893778b37851ae8))
+
+
+### Bug Fixes
+
+* **mcp:** address CodeRabbit review findings (GPG VALIDSIG, symlink/chown sync, bounded smoke tests, CI perms) ([7e6c207](https://github.com/FReak4L/cilipy/commit/7e6c2073f52617b91a6d8378bb8b223483c4e7f9))
+* **outbox:** propagate persistence error on public done() and add flush_pending() ([b5d74ae](https://github.com/FReak4L/cilipy/commit/b5d74aee0842bcd994301392abc886d72ff6e722))
+* **security,perf:** pre-release v4.8.0 bugfixes and performance hardening ([3ec3618](https://github.com/FReak4L/cilipy/commit/3ec3618d8e77d7cc0bf1b427365a111582c6044e))
+* **security,perf:** pre-release v4.8.0 bugfixes and performance hardening ([21545ee](https://github.com/FReak4L/cilipy/commit/21545ee88983b2b039ce01d07c31edfd98a43098))
+* **security,perf:** resolve all CodeRabbit PR [#109](https://github.com/FReak4L/cilipy/issues/109) findings (lock ordering, disarm, shell-words, cache race) ([6715d9b](https://github.com/FReak4L/cilipy/commit/6715d9bef788783be14146fa7f5f1daf3de5fbf2))
+* **security,perf:** resolve all CodeRabbit Round 2 findings (outbox instance_id, persist-before-publish, grouped flags, drain guard) ([8425a26](https://github.com/FReak4L/cilipy/commit/8425a26cbe498619bc06a4f5d8b14dc82e8e74ae))
+* **security,perf:** resolve all CodeRabbit Round 3 findings (outbox dirty-retry, command_guard globs/abbrevs, refreshed account) ([362b7eb](https://github.com/FReak4L/cilipy/commit/362b7eb7817390c2e04c930d4bfd2946a3d57c2b))
+
 ## [4.7.0](https://github.com/FReak4L/cilipy/compare/cilipy-v4.6.1...cilipy-v4.7.0) (2026-12-04)
 
 
