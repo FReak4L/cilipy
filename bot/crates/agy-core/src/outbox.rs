@@ -67,6 +67,10 @@ pub struct OutboxItem {
     pub tries: u32,
     #[serde(default)]
     pub next: f64,
+    /// Per-enqueue instance ID so a delivery outcome for an evicted entry never
+    /// removes or backs off a newer replacement entry with the same dedupe key.
+    #[serde(default)]
+    pub instance_id: u64,
 }
 
 /// Maximum queued items retained in `outqueue.json` during extended outages (evicts oldest).
@@ -78,6 +82,7 @@ pub struct OutQueue {
     max_age_secs: f64,
     items: Mutex<Vec<OutboxItem>>,
     save_lock: Mutex<()>,
+    next_instance_id: std::sync::atomic::AtomicU64,
 }
 
 impl OutQueue {
@@ -87,14 +92,32 @@ impl OutQueue {
     }
 
     /// Opens `outqueue.json` with a custom maximum item age in seconds.
+    /// Trims oversized legacy queues above `MAX_OUTBOX_ITEMS` and persists the trimmed snapshot.
     pub fn open_with_max_age(path: impl Into<PathBuf>, max_age_secs: f64) -> Result<Self> {
         let path = path.into();
-        let items = load_items(&path)?;
+        let mut items = load_items(&path)?;
+        let mut trimmed = false;
+        if items.len() > MAX_OUTBOX_ITEMS {
+            let drop_n = items.len() - MAX_OUTBOX_ITEMS;
+            items.drain(0..drop_n);
+            trimmed = true;
+        }
+        let mut next_id = items.iter().map(|i| i.instance_id).max().unwrap_or(0).saturating_add(1);
+        for item in &mut items {
+            if item.instance_id == 0 {
+                item.instance_id = next_id;
+                next_id = next_id.saturating_add(1);
+            }
+        }
+        if trimmed {
+            atomic_write_json(&path, &items, false)?;
+        }
         Ok(Self {
             path,
             max_age_secs,
             items: Mutex::new(items),
             save_lock: Mutex::new(()),
+            next_instance_id: std::sync::atomic::AtomicU64::new(next_id),
         })
     }
 
@@ -140,34 +163,48 @@ impl OutQueue {
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let snapshot = {
+        let mut candidate = {
+            let guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            guard.clone()
+        };
+
+        // Prune expired items BEFORE the duplicate-key check so an expired same-key entry
+        // does not silently drop a freshly enqueued message.
+        candidate.retain(|i| (now - i.ts) < self.max_age_secs);
+        if candidate.iter().any(|i| i.key == resolved_key) {
+            return Ok(resolved_key);
+        }
+
+        if candidate.len() >= MAX_OUTBOX_ITEMS {
+            let drop_n = candidate.len() + 1 - MAX_OUTBOX_ITEMS;
+            candidate.drain(0..drop_n);
+        }
+
+        let instance_id = self
+            .next_instance_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        candidate.push(OutboxItem {
+            key: resolved_key.clone(),
+            chat,
+            text,
+            markup,
+            ts: now,
+            tries: 0,
+            next: now,
+            instance_id,
+        });
+        // Persist BEFORE publishing to `self.items` so a failed write leaves queued items intact.
+        self.persist_while_holding_save_lock(&candidate)?;
+        {
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-
-            if guard.iter().any(|i| i.key == resolved_key) {
-                return Ok(resolved_key);
-            }
-
-            guard.retain(|i| (now - i.ts) < self.max_age_secs);
-            if guard.len() >= MAX_OUTBOX_ITEMS {
-                let drop_n = guard.len() + 1 - MAX_OUTBOX_ITEMS;
-                guard.drain(0..drop_n);
-            }
-
-            guard.push(OutboxItem {
-                key: resolved_key.clone(),
-                chat,
-                text,
-                markup,
-                ts: now,
-                tries: 0,
-                next: now,
-            });
-            guard.clone()
-        };
-        self.persist_while_holding_save_lock(&snapshot)?;
+            *guard = candidate;
+        }
         Ok(resolved_key)
     }
 
@@ -182,51 +219,61 @@ impl OutQueue {
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let (due_items, snapshot) = {
+        let mut candidate = {
+            let guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            guard.clone()
+        };
+
+        let before = candidate.len();
+        candidate.retain(|i| (now - i.ts) < self.max_age_secs);
+        if candidate.len() != before {
+            self.persist_while_holding_save_lock(&candidate)?;
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-
-            let before = guard.len();
-            guard.retain(|i| (now - i.ts) < self.max_age_secs);
-            let snapshot = if guard.len() != before {
-                Some(guard.clone())
-            } else {
-                None
-            };
-            let due_items = guard
-                .iter()
-                .filter(|i| i.next <= now)
-                .cloned()
-                .collect();
-            (due_items, snapshot)
-        };
-        if let Some(ref snap) = snapshot {
-            self.persist_while_holding_save_lock(snap)?;
+            *guard = candidate.clone();
         }
-        Ok(due_items)
+        Ok(candidate
+            .into_iter()
+            .filter(|i| i.next <= now)
+            .collect())
     }
 
     /// Marks `key` delivered and removes it from persistent storage.
     pub fn done(&self, key: &str) -> Result<bool> {
+        self.done_matching(key, None)
+    }
+
+    fn done_instance(&self, key: &str, instance_id: u64) -> Result<bool> {
+        self.done_matching(key, Some(instance_id))
+    }
+
+    fn done_matching(&self, key: &str, instance_id: Option<u64>) -> Result<bool> {
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let (removed, snapshot) = {
+        let mut candidate = {
+            let guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            guard.clone()
+        };
+        let before = candidate.len();
+        candidate.retain(|i| !(i.key == key && instance_id.is_none_or(|id| i.instance_id == id)));
+        let removed = candidate.len() != before;
+        if removed {
+            self.persist_while_holding_save_lock(&candidate)?;
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            let before = guard.len();
-            guard.retain(|i| i.key != key);
-            let removed = guard.len() != before;
-            let snapshot = if removed { Some(guard.clone()) } else { None };
-            (removed, snapshot)
-        };
-        if let Some(ref snap) = snapshot {
-            self.persist_while_holding_save_lock(snap)?;
+            *guard = candidate;
         }
         Ok(removed)
     }
@@ -238,33 +285,46 @@ impl OutQueue {
 
     /// Deterministic timestamp variant of [`Self::failed`].
     pub fn failed_at(&self, key: &str, now: f64) -> Result<bool> {
+        self.failed_matching_at(key, None, now)
+    }
+
+    fn failed_instance_at(&self, key: &str, instance_id: u64, now: f64) -> Result<bool> {
+        self.failed_matching_at(key, Some(instance_id), now)
+    }
+
+    fn failed_matching_at(&self, key: &str, instance_id: Option<u64>, now: f64) -> Result<bool> {
         let _persist = self
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
-        let (updated, snapshot) = {
+        let mut candidate = {
+            let guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+            guard.clone()
+        };
+        let mut updated = false;
+        for item in &mut candidate {
+            if item.key == key && instance_id.is_none_or(|id| item.instance_id == id) {
+                item.tries = item.tries.saturating_add(1);
+                item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
+                updated = true;
+            }
+        }
+        if updated {
+            self.persist_while_holding_save_lock(&candidate)?;
             let mut guard = self
                 .items
                 .lock()
                 .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
-            let mut updated = false;
-            for item in guard.iter_mut() {
-                if item.key == key {
-                    item.tries = item.tries.saturating_add(1);
-                    item.next = now + 2.0 + full_jitter(item.tries, 2.0, 300.0);
-                    updated = true;
-                }
-            }
-            let snapshot = if updated { Some(guard.clone()) } else { None };
-            (updated, snapshot)
-        };
-        if let Some(ref snap) = snapshot {
-            self.persist_while_holding_save_lock(snap)?;
+            *guard = candidate;
         }
         Ok(updated)
     }
 
     /// Attempts delivery of all due items via `sender`, never holding the mutex across `.await`.
+    /// Delivery outcomes match each item's `instance_id` so evicted entries never affect newer replacements.
     /// Returns `(delivered_count, failed_count)`.
     pub async fn drain<F, Fut>(&self, mut sender: F) -> Result<(usize, usize)>
     where
@@ -276,10 +336,10 @@ impl OutQueue {
         let mut fail_count = 0usize;
         for item in due_items {
             if sender(item.clone()).await {
-                self.done(&item.key)?;
+                self.done_instance(&item.key, item.instance_id)?;
                 ok_count += 1;
             } else {
-                self.failed(&item.key)?;
+                self.failed_instance_at(&item.key, item.instance_id, now_secs())?;
                 fail_count += 1;
             }
         }

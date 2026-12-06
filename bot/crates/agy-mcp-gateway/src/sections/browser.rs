@@ -716,6 +716,16 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
     Ok((out, overflowed))
 }
 
+struct DrainAbortGuard(Vec<tokio::task::AbortHandle>);
+
+impl Drop for DrainAbortGuard {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 async fn run_cmd_bounded(
     bin: &str,
     args: &[String],
@@ -752,6 +762,10 @@ async fn run_cmd_bounded(
             None => Ok((Vec::new(), false)),
         }
     });
+    let _drain_guard = DrainAbortGuard(vec![
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    ]);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {

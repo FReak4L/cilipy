@@ -607,9 +607,9 @@ impl AclStore {
     }
 
     /// Single writer serialization protocol for ALL ACL mutations:
-    /// acquires `save_lock` BEFORE `inner.write()`, drops `inner.write()` before executing the
-    /// blocking double-`fsync` write, and holds `save_lock` until disk persistence completes so
-    /// concurrent readers never wait on disk I/O and snapshots can never reorder on disk.
+    /// acquires `save_lock` first, applies the mutation on a cloned snapshot, persists to disk
+    /// BEFORE publishing to `self.inner` (so readers never wait on `fsync`, never observe an
+    /// unpersisted grant, and failed writes leave in-memory state untouched).
     fn write_and_persist<R>(
         &self,
         f: impl FnOnce(&mut AclInner) -> Result<(R, bool)>,
@@ -618,21 +618,26 @@ impl AclStore {
             .save_lock
             .lock()
             .map_err(|e| BridgeError::Internal(format!("acl save lock poisoned: {e}")))?;
-        let (res, snapshot) = {
+        let mut candidate = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|e| BridgeError::Internal(format!("acl read lock poisoned: {e}")))?;
+            AclInner {
+                data: guard.data.clone(),
+                last_touch_save: guard.last_touch_save.clone(),
+            }
+        };
+        let (res, should_save) = f(&mut candidate)?;
+        if should_save {
+            atomic_write_json(&self.path, &candidate.data, true)?;
+        }
+        {
             let mut guard = self
                 .inner
                 .write()
                 .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-            let (res, should_save) = f(&mut guard)?;
-            let snapshot = if should_save {
-                Some(guard.data.clone())
-            } else {
-                None
-            };
-            (res, snapshot)
-        };
-        if let Some(ref data) = snapshot {
-            atomic_write_json(&self.path, data, true)?;
+            *guard = candidate;
         }
         Ok(res)
     }

@@ -506,10 +506,18 @@ pub fn get_mcp_server(config_path: &Path, name: &str) -> Result<Option<McpServer
     Ok(servers.into_iter().find(|s| s.name == name))
 }
 
-#[derive(Clone)]
-struct RawServersCacheEntry {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    ino: u64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
     mtime_ns: u128,
     len: u64,
+}
+
+#[derive(Clone)]
+struct RawServersCacheEntry {
+    fp: FileFingerprint,
     epoch: u64,
     servers: Vec<McpServerRaw>,
 }
@@ -519,7 +527,8 @@ fn raw_servers_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, RawS
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn file_fingerprint(path: &Path) -> Option<(u128, u64)> {
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     let mtime_ns = meta
         .modified()
@@ -527,13 +536,19 @@ fn file_fingerprint(path: &Path) -> Option<(u128, u64)> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some((mtime_ns, meta.len()))
+    Some(FileFingerprint {
+        ino: meta.ino(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        mtime_ns,
+        len: meta.len(),
+    })
 }
 
 /// Internal-only unmasked list of configured MCP servers for spawning subprocesses
 /// (e.g. `ai-memory` needs its real `DATABASE_URL`). Never expose to UI/logs.
-/// Cached by `(canonical_path, mtime_ns, file_len, mcp_config_epoch())` to avoid repeated
-/// blocking full-JSON disk parses on every upstream MCP tool call.
+/// Cached by `(canonical_path, ino, ctime, mtime_ns, len, mcp_config_epoch())` so even
+/// out-of-band replacements that preserve `mtime` and byte length invalidate immediately.
 pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
     if !config_path.is_file() {
         return Ok(Vec::new());
@@ -541,10 +556,10 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
     let canon = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let cur_epoch = mcp_config_epoch();
     let fp_before = file_fingerprint(&canon);
-    if let Some((mtime_ns, len)) = fp_before {
+    if let Some(ref fp) = fp_before {
         if let Ok(cache) = raw_servers_cache().lock() {
             if let Some(hit) = cache.get(&canon) {
-                if hit.mtime_ns == mtime_ns && hit.len == len && hit.epoch == cur_epoch {
+                if &hit.fp == fp && hit.epoch == cur_epoch {
                     return Ok(hit.servers.clone());
                 }
             }
@@ -610,7 +625,7 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
     // file replacement can never bind old parsed servers to a new file's fingerprint.
     let fp_after = file_fingerprint(&canon);
     let epoch_after = mcp_config_epoch();
-    if let (Some((mtime_ns, len)), true) = (fp_before, fp_before == fp_after && cur_epoch == epoch_after) {
+    if let (Some(fp), true) = (fp_before, fp_before == fp_after && cur_epoch == epoch_after) {
         if let Ok(mut cache) = raw_servers_cache().lock() {
             if cache.len() >= 64 && !cache.contains_key(&canon) {
                 cache.clear();
@@ -618,8 +633,7 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
             cache.insert(
                 canon,
                 RawServersCacheEntry {
-                    mtime_ns,
-                    len,
+                    fp,
                     epoch: cur_epoch,
                     servers: out.clone(),
                 },

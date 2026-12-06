@@ -2876,8 +2876,26 @@ impl JobManager {
                                     Arc::clone(&self.account_freed),
                                 ));
                             } else {
+                                if let Some(prev) = last.take() {
+                                    extra_notes.push(self.pool_exhausted_note(p));
+                                    break prev;
+                                }
                                 if let Some(mid) = status_msg_id {
                                     let _ = self.client.delete_message(req.chat_id, mid).await;
+                                }
+                                if !active_entry.stop_requested.load(Ordering::SeqCst) {
+                                    let note = format!(
+                                        "⚠️ <b>Account unavailable</b> · <code>{}</code> became busy or unavailable after model selection. Please retry.",
+                                        esc(&self.account_public_name(req.uid, a))
+                                    );
+                                    let _ = self
+                                        .render
+                                        .send_html_simple(
+                                            req.chat_id,
+                                            &note,
+                                            Some(self.answer_kb_for(req.uid)),
+                                        )
+                                        .await;
                                 }
                                 return Ok(());
                             }
