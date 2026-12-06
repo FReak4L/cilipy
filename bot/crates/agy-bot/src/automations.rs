@@ -63,6 +63,8 @@ struct AutoFile {
 pub struct AutoStore {
     path: PathBuf,
     data: Mutex<AutoFile>,
+    save_lock: Mutex<()>,
+    pending_save: std::sync::atomic::AtomicBool,
 }
 
 static STORES: OnceLock<DashMap<PathBuf, Arc<AutoStore>>> = OnceLock::new();
@@ -73,7 +75,12 @@ impl AutoStore {
             .ok()
             .and_then(|b| serde_json::from_slice::<AutoFile>(&b).ok())
             .unwrap_or_default();
-        Self { path, data: Mutex::new(data) }
+        Self {
+            path,
+            data: Mutex::new(data),
+            save_lock: Mutex::new(()),
+            pending_save: std::sync::atomic::AtomicBool::new(false),
+        }
     }
     pub fn list(&self) -> Vec<Automation> {
         self.data.lock().map(|g| g.items.clone()).unwrap_or_default()
@@ -82,10 +89,31 @@ impl AutoStore {
         self.list().into_iter().filter(|a| a.uid == uid).collect()
     }
     pub fn mutate<R>(&self, f: impl FnOnce(&mut Vec<Automation>) -> R) -> R {
-        let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let r = f(&mut g.items);
-        if let Err(e) = agy_core::atomic::atomic_write_bytes(&self.path, &serde_json::to_vec_pretty(&*g).unwrap_or_default(), 0o600) {
-            warn!(error = %e, "automations.json write failed");
+        self.mutate_if_dirty(|v| (f(v), true))
+    }
+    /// Acquires `save_lock` BEFORE mutating `self.data` so snapshots are persisted in strict
+    /// mutation order, while releasing `self.data` before disk I/O so readers never stall on
+    /// `fsync`. Retains `pending_save` if a disk write fails so subsequent ticks retry.
+    pub fn mutate_if_dirty<R>(&self, f: impl FnOnce(&mut Vec<Automation>) -> (R, bool)) -> R {
+        use std::sync::atomic::Ordering;
+        let _persist = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (r, payload) = {
+            let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let (r, dirty) = f(&mut g.items);
+            let need_save = dirty || self.pending_save.load(Ordering::Acquire);
+            let payload = if need_save {
+                self.pending_save.store(true, Ordering::Release);
+                Some(serde_json::to_vec_pretty(&*g).unwrap_or_default())
+            } else {
+                None
+            };
+            (r, payload)
+        };
+        if let Some(bytes) = payload {
+            match agy_core::atomic::atomic_write_bytes(&self.path, &bytes, 0o600) {
+                Ok(()) => self.pending_save.store(false, Ordering::Release),
+                Err(e) => warn!(error = %e, "automations.json write failed; retaining pending_save"),
+            }
         }
         r
     }
@@ -246,9 +274,11 @@ pub fn create(ctx: &BotCtx, uid: i64, schedule: &str, prompt: &str, now: i64) ->
 }
 
 /// Items due at `now` (enabled, next_run <= now). Advances their next_run.
+/// Skips disk persistence entirely when nothing changed (avoids idle 20s double-fsync churn).
 pub fn take_due(st: &AutoStore, now: i64) -> Vec<Automation> {
-    st.mutate(|v| {
+    st.mutate_if_dirty(|v| {
         let mut due = Vec::new();
+        let mut dirty = false;
         for a in v.iter_mut().filter(|a| a.enabled) {
             match a.next_run {
                 Some(t) if t <= now => {
@@ -256,12 +286,19 @@ pub fn take_due(st: &AutoStore, now: i64) -> Vec<Automation> {
                     a.last_run = Some(now);
                     a.runs += 1;
                     a.next_run = next_after(&a.spec, now);
+                    dirty = true;
                 }
-                None => a.next_run = next_after(&a.spec, now),
+                None => {
+                    let next = next_after(&a.spec, now);
+                    if next.is_some() {
+                        a.next_run = next;
+                        dirty = true;
+                    }
+                }
                 _ => {}
             }
         }
-        due
+        (due, dirty)
     })
 }
 
@@ -578,5 +615,11 @@ mod tests {
         assert_eq!(a1.next_run, Some(now + 3600));
         assert_eq!(a1.runs, 1);
         assert_eq!(take_due(&back, now + 3600).len(), 1);
+
+        // Idle take_due must not touch disk when no automation is due.
+        let idle_path = dir.path().join("idle_automations.json");
+        let idle_store = AutoStore::open(idle_path.clone());
+        assert!(take_due(&idle_store, now).is_empty());
+        assert!(!idle_path.exists(), "idle take_due must not create/rewrite automations.json");
     }
 }

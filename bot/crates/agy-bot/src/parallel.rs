@@ -648,10 +648,19 @@ pub async fn repo_root(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
 
 fn file_hash(p: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
-    match std::fs::read(p) {
-        Ok(b) => {
+    use std::io::Read;
+
+    match std::fs::File::open(p) {
+        Ok(mut f) => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            b.hash(&mut h);
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => buf[..n].hash(&mut h),
+                    Err(_) => return 1,
+                }
+            }
             h.finish() | 2
         }
         Err(_) => 1, // deleted
@@ -659,11 +668,12 @@ fn file_hash(p: &std::path::Path) -> u64 {
 }
 
 /// Dirty files (tracked changes + untracked) -> content hash. Bridge dirs are ignored.
+/// Runs file hashing inside `spawn_blocking` so large trees never stall Tokio workers.
 pub async fn dirty_snapshot(root: &std::path::Path) -> HashMap<String, u64> {
-    let mut m = HashMap::new();
     let Some(out) = git(root, &["status", "--porcelain=v1", "-uall", "-z"]).await else {
-        return m;
+        return HashMap::new();
     };
+    let mut paths = Vec::new();
     let mut it = out.split('\0');
     while let Some(e) = it.next() {
         if e.len() < 4 {
@@ -677,10 +687,19 @@ pub async fn dirty_snapshot(root: &std::path::Path) -> HashMap<String, u64> {
         if path.starts_with(".parallel/") || path.starts_with(".agents/teamwork/") {
             continue;
         }
-        let h = file_hash(&root.join(&path));
-        m.insert(path, h);
+        paths.push(path);
     }
-    m
+    let root_owned = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut m = HashMap::with_capacity(paths.len());
+        for path in paths {
+            let h = file_hash(&root_owned.join(&path));
+            m.insert(path, h);
+        }
+        m
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Project agent used for mothers (`.agents/agents/tg-mother/agent.md`).
@@ -1058,8 +1077,20 @@ impl JobManager {
                     pool.record_failure(&a.id, &cls, &msg);
                     if !same_retry {
                         same_retry = true;
+                        pinned = Some(a.id.clone());
                         last = Some((res, prog));
-                        tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(delay_s);
+                        while tokio::time::Instant::now() < deadline {
+                            if stop_flag() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        if stop_flag() {
+                            if let Some((r, pr)) = last.take() {
+                                return EngineOutcome { res: r, progress: pr, account: Some(a.id.clone()), notes };
+                            }
+                        }
                         continue;
                     }
                     if cls.class == FailureClass::Network {

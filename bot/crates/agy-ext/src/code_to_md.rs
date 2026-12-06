@@ -903,7 +903,50 @@ pub async fn pack_to_markdown(opts: &PackOptions) -> Result<PackResult, String> 
             None => ("(root)".to_string(), rel.clone()),
         };
         let lang = lang_for_path(fpath);
-        let bytes = match std::fs::read(fpath) {
+        // Check metadata size BEFORE reading so oversized binaries/archives never allocate RAM.
+        let meta_len = match std::fs::metadata(fpath) {
+            Ok(m) => m.len() as usize,
+            Err(_) => {
+                skipped_files += 1;
+                entries.push(FileEntry {
+                    rel_path: rel,
+                    folder,
+                    name,
+                    lang,
+                    bytes_len: 0,
+                    lines_len: 0,
+                    status: "unreadable",
+                    content: None,
+                    symbols: Vec::new(),
+                });
+                continue;
+            }
+        };
+        if meta_len > opts.max_file_bytes {
+            total_bytes += meta_len;
+            skipped_files += 1;
+            entries.push(FileEntry {
+                rel_path: rel,
+                folder,
+                name,
+                lang,
+                bytes_len: meta_len,
+                lines_len: 0,
+                status: "skipped (exceeds max_file_bytes)",
+                content: None,
+                symbols: Vec::new(),
+            });
+            continue;
+        }
+        // Cap read to max_file_bytes + 1 so a concurrently growing file cannot OOM.
+        let read_res = std::fs::File::open(fpath).and_then(|f| {
+            use std::io::Read;
+            let mut buf = Vec::with_capacity(meta_len.min(opts.max_file_bytes));
+            f.take((opts.max_file_bytes as u64).saturating_add(1))
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let bytes = match read_res {
             Ok(b) => b,
             Err(_) => {
                 skipped_files += 1;

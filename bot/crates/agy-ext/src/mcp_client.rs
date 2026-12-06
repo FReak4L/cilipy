@@ -70,7 +70,7 @@ pub fn looks_like_secret(text: &str) -> bool {
 }
 
 /// Configure a [`Command`] to spawn in a fresh POSIX session/process group via `setsid()`.
-pub(crate) fn configure_new_session(cmd: &mut Command) {
+pub fn configure_new_session(cmd: &mut Command) {
     // SAFETY: `libc::setsid()` and reading `errno` via `last_os_error()` are async-signal-safe
     // and safe to invoke between `fork()` and `exec()`.
     unsafe {
@@ -102,12 +102,12 @@ pub(crate) fn signal_process_group(pgid: libc::pid_t, sig: libc::c_int) -> bool 
 }
 
 /// RAII guard that ensures an un-reaped child's process group is `SIGKILL`ed on drop/cancellation.
-pub(crate) struct ProcessGroupGuard {
+pub struct ProcessGroupGuard {
     pgid: Option<libc::pid_t>,
 }
 
 impl ProcessGroupGuard {
-    pub(crate) fn new(child_id: Option<u32>) -> Self {
+    pub fn new(child_id: Option<u32>) -> Self {
         let pgid = child_id.and_then(|id| libc::pid_t::try_from(id).ok().filter(|&p| p > 0));
         Self { pgid }
     }
@@ -117,7 +117,7 @@ impl ProcessGroupGuard {
     }
 
     /// Disarm once the direct child has been reaped (preventing signaling a reused PID).
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.pgid = None;
     }
 }
@@ -803,6 +803,7 @@ struct PooledMcpConn {
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     next_id: u64,
     last_used: Instant,
+    spawn_epoch: u64,
 }
 
 impl PooledMcpConn {
@@ -810,6 +811,7 @@ impl PooledMcpConn {
         cmd: &[String],
         env_overrides: Option<&HashMap<String, String>>,
         init_timeout: Duration,
+        spawn_epoch: u64,
     ) -> Result<Self> {
         let server_name = cmd[0].clone();
         let mut command = Command::new(&server_name);
@@ -940,6 +942,7 @@ impl PooledMcpConn {
             stderr_task,
             next_id: 2,
             last_used: Instant::now(),
+            spawn_epoch,
         })
     }
 
@@ -1119,15 +1122,12 @@ impl McpClientPool {
         }
     }
 
-    fn ro_cache_epoch_stale(&self, cur_epoch: u64) -> bool {
+    fn sync_ro_cache_epoch(&self, cur_epoch: u64) {
         let prev = self
             .seen_config_epoch
             .swap(cur_epoch, std::sync::atomic::Ordering::SeqCst);
         if prev != cur_epoch {
             self.clear_ro_cache();
-            true
-        } else {
-            false
         }
     }
 
@@ -1253,6 +1253,9 @@ impl McpClientPool {
         let ttl_secs = self
             .ro_cache_ttl_secs
             .load(std::sync::atomic::Ordering::Relaxed);
+        let cur_epoch = crate::mcp_config::mcp_config_epoch();
+        self.sync_ro_cache_epoch(cur_epoch);
+
         let cache_ttl = Duration::from_secs(ttl_secs);
         let cacheable = ttl_secs > 0 && is_readonly_mcp_tool(tool_name);
         let cache_key = if cacheable {
@@ -1273,7 +1276,6 @@ impl McpClientPool {
 
         let cmd_owned = key.0.clone();
 
-        let cur_epoch = crate::mcp_config::mcp_config_epoch();
         let slot = {
             let mut map = self.entries.lock().await;
             Arc::clone(
@@ -1292,7 +1294,7 @@ impl McpClientPool {
             Some(conn) => {
                 conn.last_used.elapsed() > MCP_POOL_IDLE_TTL
                     || !conn.is_alive()
-                    || self.ro_cache_epoch_stale(cur_epoch)
+                    || conn.spawn_epoch != cur_epoch
             }
             None => false,
         };
@@ -1305,7 +1307,7 @@ impl McpClientPool {
         let mut was_warm = guard.is_some();
         let mut conn = match guard.take() {
             Some(c) => c,
-            None => PooledMcpConn::spawn_and_init(&cmd_owned, env_overrides, init_timeout).await?,
+            None => PooledMcpConn::spawn_and_init(&cmd_owned, env_overrides, init_timeout, cur_epoch).await?,
         };
 
         // Hold `conn` outside `guard` across the await so dropping a cancelled future
@@ -1331,7 +1333,7 @@ impl McpClientPool {
                         was_warm = false;
                         let _ = was_warm;
                         let mut fresh =
-                            PooledMcpConn::spawn_and_init(&cmd_owned, env_overrides, init_timeout)
+                            PooledMcpConn::spawn_and_init(&cmd_owned, env_overrides, init_timeout, cur_epoch)
                                 .await?;
                         let retry_res = fresh
                             .call_tool(tool_name, arguments, timeout_dur)

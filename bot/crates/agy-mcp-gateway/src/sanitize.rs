@@ -29,28 +29,74 @@ const FORBIDDEN_PATH_FRAGMENTS: &[&str] = &[
     "/proc/self/environ",
 ];
 
+/// Collapse non-canonical separators (`\`, `//`, `/./`, and `/../`) lexically so
+/// paths like `/etc//agy-telegram/bot.env`, `open("/etc/./shadow")`, or `/etc/foo/../shadow`
+/// cannot evade fragment checks.
+fn lexical_normalize_paths(raw: &str) -> String {
+    let mut unified = raw.replace('\\', "/");
+    while unified.contains("//") {
+        unified = unified.replace("//", "/");
+    }
+    while unified.contains("/./") {
+        unified = unified.replace("/./", "/");
+    }
+    let mut out = String::with_capacity(unified.len());
+    for (idx, part) in unified.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let abs = part.starts_with('/');
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in part.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if !segs.is_empty() && *segs.last().unwrap_or(&"") != ".." {
+                    segs.pop();
+                } else if !abs {
+                    segs.push("..");
+                }
+            } else {
+                segs.push(seg);
+            }
+        }
+        if abs {
+            out.push('/');
+        }
+        out.push_str(&segs.join("/"));
+    }
+    out
+}
+
 /// Returns `true` if a path (or command string) references a hard-protected credential file or dir.
 pub fn is_forbidden_path(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    // Canonicalize simple relative traversal markers too
-    let normalized = lower.replace('\\', "/");
+    // Check BOTH the original slash-unified string and its lexically normalized form so `..`
+    // resolution can never erase an embedded forbidden path (e.g. `/etc/agy-telegram/bot.env/../x`).
+    let slash_unified = lower.replace('\\', "/");
+    let normalized = lexical_normalize_paths(&lower);
     if FORBIDDEN_PATH_FRAGMENTS
         .iter()
-        .any(|frag| normalized.contains(frag))
+        .any(|frag| slash_unified.contains(frag) || normalized.contains(frag))
     {
         return true;
     }
-    // Also check real canonical path on disk when it exists
-    if let Ok(canon) = std::fs::canonicalize(Path::new(raw.trim())) {
-        let canon_s = canon.to_string_lossy().to_ascii_lowercase();
-        if FORBIDDEN_PATH_FRAGMENTS
-            .iter()
-            .any(|frag| canon_s.contains(frag))
-        {
-            return true;
+    // Probe filesystem canonicalization for any path within Linux PATH_MAX (4096 bytes),
+    // skipping only multi-KB blobs that cannot be valid filesystem paths anyway.
+    if trimmed.len() <= 4096 {
+        if let Ok(canon) = std::fs::canonicalize(Path::new(trimmed)) {
+            let canon_s = canon.to_string_lossy().to_ascii_lowercase();
+            if FORBIDDEN_PATH_FRAGMENTS
+                .iter()
+                .any(|frag| canon_s.contains(frag))
+            {
+                return true;
+            }
         }
     }
     false
@@ -146,6 +192,11 @@ mod tests {
             "/var/lib/agy-telegram/accounts/acc1/home/.gemini/antigravity-oauth-token"
         ));
         assert!(is_forbidden_path("/etc/agy-telegram/bot.env"));
+        assert!(is_forbidden_path("/etc//agy-telegram/bot.env"));
+        assert!(is_forbidden_path("/etc/./agy-telegram/bot.env"));
+        assert!(is_forbidden_path("/etc/foo/../agy-telegram/bot.env"));
+        assert!(is_forbidden_path("/etc/agy-telegram/bot.env/../safe"));
+        assert!(is_forbidden_path("open(\"/etc//agy-telegram/bot.env\")"));
         assert!(is_forbidden_path("/root/.ssh/id_ed25519"));
         assert!(!is_forbidden_path("/root/agy-workspace/src/main.rs"));
 

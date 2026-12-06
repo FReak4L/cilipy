@@ -57,17 +57,40 @@ impl JobManager {
         if wanted.is_none() && !rejected {
             return ModelDecision::Keep;
         }
-        let list: Vec<ModelInfo> = if force_refresh {
-            models_pool::refresh(&self.cfg, a).await
-        } else {
-            if models_pool::is_stale(&self.cfg.state_dir, &a.id) && !models_pool::load(&self.cfg.state_dir, &a.id).is_empty() {
-                let cfg = Arc::clone(&self.cfg);
-                let a2 = a.clone();
-                tokio::spawn(async move {
-                    models_pool::refresh(&cfg, &a2).await;
-                });
+        let resolved_proxy: Result<Option<String>, String> = match self
+            .proxies()
+            .map(|r| r.resolve(a.proxy_id.as_deref()))
+        {
+            Some(agy_core::proxies::ResolvedProxy::Blocked { reason, .. }) => Err(reason),
+            Some(agy_core::proxies::ResolvedProxy::Use { url, .. }) => Ok(Some(url)),
+            _ => Ok(None),
+        };
+        let list: Vec<ModelInfo> = match resolved_proxy {
+            Err(reason) => {
+                tracing::warn!(
+                    account = %a.id,
+                    reason = %reason,
+                    "skipping live `agy models` refresh because sticky proxy is fail-closed"
+                );
+                models_pool::load(&self.cfg.state_dir, &a.id)
             }
-            models_pool::ensure(&self.cfg, a).await
+            Ok(proxy_url) => {
+                if force_refresh {
+                    models_pool::refresh_with_proxy(&self.cfg, a, proxy_url.as_deref()).await
+                } else {
+                    if models_pool::is_stale(&self.cfg.state_dir, &a.id)
+                        && !models_pool::load(&self.cfg.state_dir, &a.id).is_empty()
+                    {
+                        let cfg = Arc::clone(&self.cfg);
+                        let a2 = a.clone();
+                        let px_bg = proxy_url.clone();
+                        tokio::spawn(async move {
+                            models_pool::refresh_with_proxy(&cfg, &a2, px_bg.as_deref()).await;
+                        });
+                    }
+                    models_pool::ensure_with_proxy(&self.cfg, a, proxy_url.as_deref()).await
+                }
+            }
         };
         if list.is_empty() {
             return ModelDecision::Keep;
