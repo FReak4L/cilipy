@@ -69,11 +69,15 @@ pub struct OutboxItem {
     pub next: f64,
 }
 
+/// Maximum queued items retained in `outqueue.json` during extended outages (evicts oldest).
+pub const MAX_OUTBOX_ITEMS: usize = 500;
+
 /// Thread-safe persistent outgoing delivery queue with dedupe, TTL expiry, and atomic `0o600` save.
 pub struct OutQueue {
     path: PathBuf,
     max_age_secs: f64,
     items: Mutex<Vec<OutboxItem>>,
+    save_lock: Mutex<()>,
 }
 
 impl OutQueue {
@@ -90,7 +94,16 @@ impl OutQueue {
             path,
             max_age_secs,
             items: Mutex::new(items),
+            save_lock: Mutex::new(()),
         })
+    }
+
+    fn persist_snapshot(&self, snapshot: &[OutboxItem]) -> Result<()> {
+        let _persist = self
+            .save_lock
+            .lock()
+            .map_err(|e| BridgeError::Internal(format!("outbox save lock poisoned: {e}")))?;
+        atomic_write_json(&self.path, snapshot, false)
     }
 
     pub fn path(&self) -> &Path {
@@ -127,25 +140,34 @@ impl OutQueue {
             _ => dedupe_key(chat, &text),
         };
 
-        let mut guard = self
-            .items
-            .lock()
-            .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
+        let snapshot = {
+            let mut guard = self
+                .items
+                .lock()
+                .map_err(|e| BridgeError::Internal(format!("outbox lock poisoned: {e}")))?;
 
-        if guard.iter().any(|i| i.key == resolved_key) {
-            return Ok(resolved_key);
-        }
+            if guard.iter().any(|i| i.key == resolved_key) {
+                return Ok(resolved_key);
+            }
 
-        guard.push(OutboxItem {
-            key: resolved_key.clone(),
-            chat,
-            text,
-            markup,
-            ts: now,
-            tries: 0,
-            next: now,
-        });
-        atomic_write_json(&self.path, &*guard, false)?;
+            guard.retain(|i| (now - i.ts) < self.max_age_secs);
+            if guard.len() >= MAX_OUTBOX_ITEMS {
+                let drop_n = guard.len() + 1 - MAX_OUTBOX_ITEMS;
+                guard.drain(0..drop_n);
+            }
+
+            guard.push(OutboxItem {
+                key: resolved_key.clone(),
+                chat,
+                text,
+                markup,
+                ts: now,
+                tries: 0,
+                next: now,
+            });
+            guard.clone()
+        };
+        self.persist_snapshot(&snapshot)?;
         Ok(resolved_key)
     }
 

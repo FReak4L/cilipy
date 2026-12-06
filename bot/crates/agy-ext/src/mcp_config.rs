@@ -506,13 +506,52 @@ pub fn get_mcp_server(config_path: &Path, name: &str) -> Result<Option<McpServer
     Ok(servers.into_iter().find(|s| s.name == name))
 }
 
+#[derive(Clone)]
+struct RawServersCacheEntry {
+    mtime_ns: u128,
+    len: u64,
+    epoch: u64,
+    servers: Vec<McpServerRaw>,
+}
+
+fn raw_servers_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, RawServersCacheEntry>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, RawServersCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
 /// Internal-only unmasked list of configured MCP servers for spawning subprocesses
 /// (e.g. `ai-memory` needs its real `DATABASE_URL`). Never expose to UI/logs.
+/// Cached by `(canonical_path, mtime_ns, file_len, mcp_config_epoch())` to avoid repeated
+/// blocking full-JSON disk parses on every upstream MCP tool call.
 pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
     if !config_path.is_file() {
         return Ok(Vec::new());
     }
-    let (_, data) = load_mcp_config(config_path)?;
+    let canon = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let cur_epoch = mcp_config_epoch();
+    let fp = file_fingerprint(&canon);
+    if let Some((mtime_ns, len)) = fp {
+        if let Ok(cache) = raw_servers_cache().lock() {
+            if let Some(hit) = cache.get(&canon) {
+                if hit.mtime_ns == mtime_ns && hit.len == len && hit.epoch == cur_epoch {
+                    return Ok(hit.servers.clone());
+                }
+            }
+        }
+    }
+
+    let (_, data) = load_mcp_config(&canon)?;
     let Some(servers) = data.get("mcpServers").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
@@ -566,6 +605,22 @@ pub fn list_mcp_servers_raw(config_path: &Path) -> Result<Vec<McpServerRaw>> {
             env,
             headers,
         });
+    }
+    if let Some((mtime_ns, len)) = file_fingerprint(&canon) {
+        if let Ok(mut cache) = raw_servers_cache().lock() {
+            if cache.len() >= 64 && !cache.contains_key(&canon) {
+                cache.clear();
+            }
+            cache.insert(
+                canon,
+                RawServersCacheEntry {
+                    mtime_ns,
+                    len,
+                    epoch: cur_epoch,
+                    servers: out.clone(),
+                },
+            );
+        }
     }
     Ok(out)
 }

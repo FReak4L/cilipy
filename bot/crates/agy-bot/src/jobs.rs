@@ -2804,6 +2804,10 @@ impl JobManager {
                             }
                         });
                     if may_pause_for_pick {
+                        // Release BOTH `inflight` and `global_permit` before waiting up to 600s
+                        // for human model selection so we neither starve the account nor invert
+                        // the `global_permit -> inflight` lock order when re-acquiring.
+                        drop(inflight.take());
                         drop(global_permit.take());
                     }
                     let decision = self
@@ -2831,6 +2835,29 @@ impl JobManager {
                                     let _ = self.client.delete_message(req.chat_id, mid).await;
                                 }
                                 return Ok(());
+                            }
+                        }
+                    }
+                    // Re-acquire `inflight` AFTER `global_permit` (strict lock ordering).
+                    // If `a.id` became busy while paused for model selection, loop back with
+                    // `a.id` pinned and the chosen model applied so the standard wait path runs.
+                    if inflight.is_none() && !matches!(decision, ModelDecision::Cancelled(_)) {
+                        if let Some(ref p) = pool {
+                            let re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
+                                self.account_proxy_allowed(cand)
+                            });
+                            if re_picked.is_some() {
+                                inflight = Some(InFlightGuard(
+                                    Arc::clone(p),
+                                    a.id.clone(),
+                                    Arc::clone(&self.account_freed),
+                                ));
+                            } else {
+                                if let ModelDecision::Use(ref chosen) = decision {
+                                    engine_req.model = Some(chosen.clone());
+                                }
+                                pinned_account = Some(a.id.clone());
+                                continue;
                             }
                         }
                     }

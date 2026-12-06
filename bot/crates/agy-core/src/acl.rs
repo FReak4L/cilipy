@@ -559,6 +559,7 @@ pub struct AclStore {
     start_notify_cooldown: u64,
     max_pending: std::sync::atomic::AtomicUsize,
     inner: RwLock<AclInner>,
+    save_lock: std::sync::Mutex<()>,
 }
 
 impl AclStore {
@@ -601,7 +602,16 @@ impl AclStore {
             start_notify_cooldown,
             max_pending: std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_PENDING_USERS),
             inner: RwLock::new(inner),
+            save_lock: std::sync::Mutex::new(()),
         })
+    }
+
+    fn persist_snapshot(&self, snapshot: &AclData) -> Result<()> {
+        let _persist = self
+            .save_lock
+            .lock()
+            .map_err(|e| BridgeError::Internal(format!("acl save lock poisoned: {e}")))?;
+        atomic_write_json(&self.path, snapshot, true)
     }
 
     /// Registers additional owner IDs (e.g. from comma-separated `OWNER_ID` or `OWNER_IDS`).
@@ -743,14 +753,24 @@ impl AclStore {
     }
 
     /// Deterministic timestamp variant of [`Self::touch_user`].
+    /// Drops the in-memory `RwLock` before executing the atomic double-`fsync` disk write
+    /// so concurrent readers (`is_approved`, `get_user`) never stall on disk I/O.
     pub fn touch_user_at(&self, user: &User, now: f64) -> Result<AclUser> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
-        let (rec, should_save) = touch_user_locked(&mut guard, &self.owner_ids, user, now);
-        if should_save {
-            atomic_write_json(&self.path, &guard.data, true)?;
+        let (rec, snapshot) = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|e| BridgeError::Internal(format!("acl write lock poisoned: {e}")))?;
+            let (rec, should_save) = touch_user_locked(&mut guard, &self.owner_ids, user, now);
+            let snapshot = if should_save {
+                Some(guard.data.clone())
+            } else {
+                None
+            };
+            (rec, snapshot)
+        };
+        if let Some(data) = snapshot {
+            self.persist_snapshot(&data)?;
         }
         Ok(rec)
     }

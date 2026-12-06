@@ -145,4 +145,23 @@ class PipelineCacheManager:
                 """,
                 (key, normalized, engine_scope, serialized, now, expires_at),
             )
+            # Periodically prune expired rows and enforce a bounded row cap so long-running
+            # MCP servers cannot grow SQLite cache files indefinitely.
+            self._writes_since_purge = getattr(self, "_writes_since_purge", 0) + 1
+            if self._writes_since_purge >= 25:
+                self._writes_since_purge = 0
+                await self._conn.execute(
+                    "DELETE FROM search_cache WHERE expires_at <= ?",
+                    (now,),
+                )
+                await self._conn.execute(
+                    """
+                    DELETE FROM search_cache
+                    WHERE query_hash IN (
+                        SELECT query_hash FROM search_cache
+                        ORDER BY created_at DESC
+                        LIMIT -1 OFFSET 2000
+                    )
+                    """
+                )
             await self._conn.commit()
