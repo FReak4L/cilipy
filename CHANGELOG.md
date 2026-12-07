@@ -1,5 +1,27 @@
 # Changelog
 
+## [4.9.0](https://github.com/FReak4L/cilipy/compare/cilipy-v4.8.0...cilipy-v4.9.0) (2026-12-07)
+
+
+### Features
+
+* add self-hosted Rust CodeRabbit review skill and CLI stack ([5b672b5](https://github.com/FReak4L/cilipy/commit/5b672b5741e2981a589129dd5ab12073cd513968))
+* add self-hosted Rust CodeRabbit review skill and CLI stack ([76f44a0](https://github.com/FReak4L/cilipy/commit/76f44a04bb59bf50189eca9888bd742082cc71d5))
+* upgrade selfhosted-coderabbit to Evergreen v2 (Opengrep, OSV, Oxlint, Ruff, Reviewdog, cgroup v2) ([ecf3a71](https://github.com/FReak4L/cilipy/commit/ecf3a71fb171d88a2f8ec39343ae71b27a7c6b15))
+* upgrade selfhosted-coderabbit to Evergreen v2 (Opengrep, OSV, Oxlint, Ruff, Reviewdog, cgroup v2) ([90626c6](https://github.com/FReak4L/cilipy/commit/90626c6e446caa1f450fc4f811536fb852c3d47f))
+
+
+### Bug Fixes
+
+* address CodeRabbit review on RevealOnScroll hydration and atomic binary activation ([26d7a70](https://github.com/FReak4L/cilipy/commit/26d7a70df8ac3ab91d80619df1b41b52e42a4b70))
+* disambiguate operator rollback hold from interrupted binary activation ([b58ad49](https://github.com/FReak4L/cilipy/commit/b58ad49eb6a2771659e6183a9a3a316369b00f57))
+* harden ast-grep 0.51 schema compatibility and surface scan errors ([f7fd111](https://github.com/FReak4L/cilipy/commit/f7fd111cbe31f8a4f4b0c3a79ea30bcbec11e53e))
+* harden ast-grep 0.51 schema compatibility and surface scan errors ([e1c4df9](https://github.com/FReak4L/cilipy/commit/e1c4df9b31eaac03019ba6e0ed65c5a5041bf0da))
+* patch serde_json CVEs, async self-update, XSS/zip-slip hardening, and CI/lint issues ([5d35d89](https://github.com/FReak4L/cilipy/commit/5d35d8970bd71fbcf2ebae18baa9a14b4598db5e))
+* patch serde_json CVEs, async self-update, XSS/zip-slip hardening, and CI/lint issues ([a994c17](https://github.com/FReak4L/cilipy/commit/a994c17198c1d52d70a884230fc1dccf8d8a7978))
+* preserve rollback symlink during repair and respect operator rollback ([dcac239](https://github.com/FReak4L/cilipy/commit/dcac239063127a440a6c95e27394b9ab4370dadb))
+* re-check rollback hold immediately before binary publication and symlink activation ([45383d8](https://github.com/FReak4L/cilipy/commit/45383d80ac894be8553e835aeb9be520fc687f23))
+
 ## [4.8.0](https://github.com/FReak4L/cilipy/compare/cilipy-v4.7.0...cilipy-v4.8.0) (2026-12-06)
 
 
