@@ -36,14 +36,9 @@ DEFAULT_CUSTOM_RULES_DIR = Path(
     os.environ.get(
         "CILIPY_AST_RULES_DIR",
         str(
-            STACK_ROOT
-            / "config"
-            / "gemini"
-            / "skills"
-            / "selfhosted-coderabbit"
-            / "rules"
-            if (STACK_ROOT / "config" / "gemini" / "skills" / "selfhosted-coderabbit" / "rules").is_dir()
-            else SCRIPT_DIR.parent.parent / "skills" / "selfhosted-coderabbit" / "rules"
+            STACK_ROOT / "config" / "gemini" / "skills" / "selfhosted-coderabbit"
+            if (STACK_ROOT / "config" / "gemini" / "skills" / "selfhosted-coderabbit" / "sgconfig.yml").is_file()
+            else SCRIPT_DIR.parent.parent / "skills" / "selfhosted-coderabbit"
         ),
     )
 )
@@ -126,6 +121,9 @@ def scan_ast_grep(
     res = run_cmd(cmd, cwd=repo, timeout=180)
     findings: list[Finding] = []
     raw_out = res.stdout.strip()
+    if not raw_out and res.returncode != 0 and res.stderr.strip():
+        first_err = res.stderr.strip().splitlines()[0]
+        return [], f"{label}: ERROR ({first_err})"
     if raw_out:
         try:
             items = json.loads(raw_out)

@@ -3,4 +3,5 @@ language: tsx
 severity: error
 message: "`dangerouslySetInnerHTML` requires explicit allowlist sanitization at the call site to prevent XSS."
 rule:
-  pattern: dangerouslySetInnerHTML={$$$VAL}
+  kind: jsx_attribute
+  regex: "^dangerouslySetInnerHTML\\b"
