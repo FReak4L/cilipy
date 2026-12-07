@@ -42,4 +42,28 @@ else
   git clone --depth 1 https://github.com/coderabbitai/ast-grep-essentials.git "$RULES_DIR"
 fi
 
+# Normalize legacy upstream rules for ast-grep >=0.50 strict schema:
+# 1) Strip unknown top-level `ast-grep-essentials:` metadata key
+# 2) Quarantine rules whose legacy util IDs contain characters disallowed by newer ast-grep
+find "${RULES_DIR}/rules" -type f \( -name '*.yml' -o -name '*.yaml' \) -exec sed -i '/^ast-grep-essentials:/d' {} +
+python3 - "$RULES_DIR" << 'PY'
+import pathlib, re, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+quarantine = root / "_incompatible_rules"
+quarantine.mkdir(exist_ok=True)
+for _ in range(200):
+    r = subprocess.run(["ast-grep", "scan", "-c", str(root / "sgconfig.yml"), "/dev/null"], capture_output=True, text=True)
+    if r.returncode == 0 or "Cannot parse rule" not in r.stderr:
+        break
+    m = re.search(r"Cannot parse rule (\S+)", r.stderr)
+    if not m:
+        break
+    bad = pathlib.Path(m.group(1))
+    rel = bad.relative_to(root / "rules")
+    dest = quarantine / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    bad.rename(dest)
+print(f"Active CodeRabbit ast-grep rules: {sum(1 for _ in (root / 'rules').rglob('*.y*ml'))}")
+PY
+
 echo "Self-hosted CodeRabbit stack ready."

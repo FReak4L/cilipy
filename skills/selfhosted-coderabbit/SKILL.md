@@ -19,8 +19,8 @@ Run a complete, zero-cloud, zero-Docker code review pipeline optimized for low-R
 ## Installed Components
 
 - **AST Engine (`ast-grep` Rust):** `/usr/local/bin/ast-grep`
-- **Official CodeRabbit Open-Source Ruleset (184 rules, 15 languages):** `/root/agy-stack/tools/coderabbit-rules/ast-grep-essentials`
-- **Custom `cilipy` AST Rules:** `skills/selfhosted-coderabbit/rules/` (`rust-blocking-sleep`, `rust-dbg-macro`, `ts-dangerously-set-inner-html`)
+- **Official CodeRabbit Open-Source Ruleset (`ast-grep-essentials`, 117 active rules verified under `ast-grep 0.51+`):** `~/agy-stack/tools/coderabbit-rules/ast-grep-essentials`
+- **Custom `cilipy` AST Rules:** `skills/selfhosted-coderabbit/sgconfig.yml` + `rules/` (`cilipy-rust-blocking-sleep`, `cilipy-rust-dbg-macro`, `cilipy-ts-dangerously-set-inner-html`)
 - **Secret Scanner:** `gitleaks`
 - **CI Workflow Linter:** `actionlint`
 - **Shell Script Linter:** `shellcheck`
