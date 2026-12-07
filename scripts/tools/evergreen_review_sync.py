@@ -67,6 +67,8 @@ def sha256_file(path: Path) -> str:
 
 
 def atomic_symlink(target: Path, link_path: Path) -> None:
+    if link_path.is_symlink() and link_path.resolve() == target.resolve():
+        return
     prev_link = link_path.with_name(link_path.name + ".previous")
     if link_path.is_symlink():
         cur_target = os.readlink(link_path)
@@ -122,13 +124,13 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
     tag, asset, pub_raw = chosen
     target = OPT_ROOT / "releases" / "bin" / f"{name}-{tag}"
     bin_link = OPT_ROOT / "bin" / name
-    if (
-        target.is_file()
-        and (target.stat().st_mode & 0o111) == 0o111
-        and bin_link.is_symlink()
-        and bin_link.resolve() == target.resolve()
-    ):
-        return {"name": name, "status": "up-to-date", "version": tag}
+    if target.is_file() and (target.stat().st_mode & 0o111) == 0o111:
+        if bin_link.is_symlink():
+            resolved_bin = bin_link.resolve()
+            if resolved_bin == target.resolve():
+                return {"name": name, "status": "up-to-date", "version": tag}
+            if resolved_bin.is_file():
+                return {"name": name, "status": "held-rollback", "version": tag}
     if dry_run:
         return {"name": name, "status": "would-update", "version": tag, "published_at": pub_raw}
 
