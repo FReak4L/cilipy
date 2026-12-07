@@ -39,7 +39,7 @@ export default function RevealOnScroll({
   const visible = revealed || noObserver;
 
   useEffect(() => {
-    if (noObserver) return;
+    if (noObserver || typeof IntersectionObserver === "undefined") return;
     const el = ref.current;
     if (!el) return;
 

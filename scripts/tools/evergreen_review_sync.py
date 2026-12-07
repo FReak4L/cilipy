@@ -121,7 +121,13 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
 
     tag, asset, pub_raw = chosen
     target = OPT_ROOT / "releases" / "bin" / f"{name}-{tag}"
-    if target.is_file():
+    bin_link = OPT_ROOT / "bin" / name
+    if (
+        target.is_file()
+        and (target.stat().st_mode & 0o111) == 0o111
+        and bin_link.is_symlink()
+        and bin_link.resolve() == target.resolve()
+    ):
         return {"name": name, "status": "up-to-date", "version": tag}
     if dry_run:
         return {"name": name, "status": "would-update", "version": tag, "published_at": pub_raw}
@@ -179,12 +185,20 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
         if chk.returncode != 0:
             return {"name": name, "status": "blocked", "detail": f"canary --version failed: {chk.stderr[:80]}"}
 
-        shutil.copy2(staged_bin, target)
-        os.chmod(target, 0o755)  # noqa: S103  # shared CLI binaries in /usr/local/bin require r-x for non-root users
-        atomic_symlink(target, OPT_ROOT / "bin" / name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_target = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        try:
+            shutil.copy2(staged_bin, tmp_target)
+            os.chmod(tmp_target, 0o755)  # noqa: S103  # shared CLI binaries in /usr/local/bin require r-x for non-root users
+            os.replace(tmp_target, target)
+        except BaseException:
+            tmp_target.unlink(missing_ok=True)
+            raise
+        (OPT_ROOT / "bin").mkdir(parents=True, exist_ok=True)
+        atomic_symlink(target, bin_link)
         usr_link = Path("/usr/local/bin") / name
         if usr_link.is_symlink() or not usr_link.exists():
-            atomic_symlink(OPT_ROOT / "bin" / name, usr_link)
+            atomic_symlink(bin_link, usr_link)
 
         # Prune older releases keeping latest 2
         old = sorted((OPT_ROOT / "releases" / "bin").glob(f"{name}-*"), key=lambda p: p.stat().st_mtime, reverse=True)
