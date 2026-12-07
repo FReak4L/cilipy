@@ -1,81 +1,84 @@
 ---
 name: selfhosted-coderabbit
 description: >-
-  100% self-hosted, Docker-free, Rust-powered CodeRabbit-grade code and PR review workflow for
-  cilipy and local repositories. Combines ast-grep (Rust) + coderabbitai/ast-grep-essentials (184
-  rules across 15 languages) + custom cilipy AST rules + gitleaks + actionlint + shellcheck +
-  gortex/graphify blast-radius analysis + multi-lens semantic review. Use when reviewing PRs,
-  diffs, commits, security/a11y regressions, or running a pre-push CodeRabbit-level audit locally.
+  Evergreen (2026+), 100% self-hosted, Docker-free, OOM-safe CodeRabbit-grade code and PR review
+  stack for cilipy and multi-language repos (Rust, TS/Next.js, Python, C#/.NET, Bash, GHA YAML).
+  Combines Opengrep SAST (MIT/LGPL active feeds), ast-grep (Rust), Oxlint, Ruff, OSV-Scanner,
+  cargo-deny, gitleaks, actionlint, shellcheck, reviewdog SARIF diff-hunk filtering, cgroup v2
+  isolation (code-review.slice), weekly canary-gated auto-updates, gortex/graphify blast-radius,
+  Context7 live docs, and Mira-style evidence-grading semantic critique.
 metadata:
   skillport:
     category: code-review
-    tags: [coderabbit, self-hosted, ast-grep, rust, security, pr-review, gitleaks, actionlint, shellcheck, cilipy]
+    tags: [coderabbit, self-hosted, evergreen, opengrep, ast-grep, reviewdog, osv-scanner, oxlint, ruff, security, pr-review, cilipy]
 ---
 
-# Self-Hosted CodeRabbit Review Protocol (Rust / Docker-Free)
+# Evergreen Self-Hosted CodeRabbit Review Protocol v2.0 (Docker-Free)
 
-Run a complete, zero-cloud, zero-Docker code review pipeline optimized for low-RAM Linux VPS hosts.
+Zero-cloud, zero-Docker, year-agnostic code verification engineered for constrained Linux VPS hosts (`3.8 GiB RAM`), strictly isolated inside `code-review.slice` (`MemoryHigh=600M`, `MemoryMax=900M`, `OOMScoreAdjust=700`) so review jobs and weekly updates can never starve production bots or PostgreSQL.
 
-## Installed Components
+## Installed Evergreen Stack (`/opt/code-review/`)
 
-- **AST Engine (`ast-grep` Rust):** `/usr/local/bin/ast-grep`
-- **Official CodeRabbit Open-Source Ruleset (`ast-grep-essentials`, 117 active rules verified under `ast-grep 0.51+`):** `~/agy-stack/tools/coderabbit-rules/ast-grep-essentials`
-- **Custom `cilipy` AST Rules:** `skills/selfhosted-coderabbit/sgconfig.yml` + `rules/` (`cilipy-rust-blocking-sleep`, `cilipy-rust-dbg-macro`, `cilipy-ts-dangerously-set-inner-html`)
-- **Secret Scanner:** `gitleaks`
-- **CI Workflow Linter:** `actionlint`
-- **Shell Script Linter:** `shellcheck`
-- **Unified Runner:** `scripts/tools/selfhosted_coderabbit.py`
-- **Bootstrap Installer:** `scripts/tools/install_selfhosted_coderabbit.sh`
+| Layer | Engine / Source | License | Role |
+| --- | --- | --- | --- |
+| **Diff Filter & PR Routing** | `reviewdog` + built-in diff-hunk filter (`+-3` lines) + SHA-256 marker | MIT | Eliminates legacy alert fatigue; exports SARIF v2.1.0 for inline PR comments |
+| **Deep SAST & Taint** | `opengrep` (`-j 1 --max-memory 450`) + `gitlab-sast` (MIT/LGPL only, `lgpl-cc`/`ee` stripped) + `RobustaStudio/semsec` + `apiiro` | LGPL-2.1 / MIT | Cross-function security & taint for Python, JS/TS, React, C# |
+| **AST Structural Rules** | `ast-grep` (Rust) + custom `cilipy` rules + `joshuadavidthomas/ast-grep-rules` (built-in SgLang) + verified CodeRabbit baseline | MIT | Rust Tokio safety, TSX XSS, language idioms |
+| **Fast Rust Linters** | `oxlint` (`--react-plugin --jsx-a11y-plugin --nextjs-plugin`) + `ruff` (`E,F,B,S,ASYNC`) + `cargo-deny` | MIT / Apache-2.0 | Millisecond JS/TS/React/A11y, Python security, Rust Cargo advisories |
+| **Live CVE & Secrets** | `osv-scanner` (live OSV.dev API) + `gitleaks` + `actionlint` + `shellcheck` | Apache-2.0 / MIT | Real-time CVEs across Cargo/pnpm/npm/Python/NuGet without stale local DB bloat |
+| **Auto-Update Control Plane** | `evergreen_review_sync.py` + `manifest.json` + weekly `agy-review-sync.timer` | Internal | 72h release cooldown, SHA-256/`gh attestation verify`, 180d dead-feed guard, Canary Gate, atomic `mv -Tf` swap + `previous` rollback |
 
-## 5-Stage Review Workflow
+## 5-Stage High-Signal Review Protocol
 
-### Stage 1 — Deterministic Static Scan (Fast, <2s)
-
-Run on uncommitted changes or a PR branch diff against `main`:
+### Stage 1 — Deterministic Static + Diff-Hunk Scan (Isolated in `code-review.slice`)
 
 ```bash
-# Review working tree changes
-python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py /path/to/repo
+# Standard PR diff review (diff-hunk filtered, zero legacy noise, inside cgroup v2 slice)
+systemd-run --pipe --wait --slice=code-review.slice -p OOMScoreAdjust=700 -p Nice=15 \
+  python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py /path/to/repo --base origin/main
 
-# Review a PR branch against main
-python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py /path/to/repo --base origin/main
+# Export unified SARIF for native reviewdog inline PR annotations
+python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py /path/to/repo \
+  --base origin/main --sarif-out /tmp/review.sarif
+reviewdog -f=sarif -filter-mode=diff_context -fail-level=error < /tmp/review.sarif
 
-# Full repository baseline scan (JSON output for agent triage)
+# Full repository baseline audit (JSON)
 python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py /path/to/repo --all --format json
 ```
 
-### Stage 2 — Structural & Blast-Radius Analysis (`gortex` + `graphify`)
+### Stage 2 — Graph Blast Radius & Live Framework Grounding
 
-For every modified symbol or shared boundary:
-1. Run `gortex` `relations` / `change.impact` to inspect callers, usages, and downstream contracts.
-2. Run `graphify` `get_pr_impact` / `shortest_path` on tracked repos for whole-graph impact.
-3. Verify zero OpenAPI / generated client / schema drift.
+1. Run `gortex` (`relations`, `change.impact`) + `graphify` (`get_pr_impact`, `shortest_path`) on modified symbols to trace callers and contract boundaries.
+2. Query `Context7` (`resolve-library-id` -> `query-docs`) before judging framework APIs (Next.js, React, Tailwind, Tokio, .NET) so review standards stay accurate in 2026, 2027, and beyond regardless of model cutoff.
 
-### Stage 3 — Semantic & Standards Audit (`cognitive-lenses`)
+### Stage 3 — Evidence-Grading Semantic Critique (`Mira` + `cognitive-lenses`)
 
-Inspect the actual diff line-by-line across 5 lenses:
-1. **Correctness & Edge Cases:** null/whitespace handling, race conditions, async blocking (Rust Tokio), CSS stacking contexts (`z-index` traps), idempotency.
-2. **Security:** URL scheme validation (`javascript:`, `data:`, `//host`), command injection, SSRF, secret leaks, untrusted input parsing.
-3. **Accessibility (WCAG 2.2 AA, for UI changes):** keyboard reachability, focus-visible contrast on light & dark surfaces, `aria-label` hierarchy, 24x24px target sizes, no nested interactive controls.
-4. **Performance & Resource Discipline:** N+1 queries, memory spikes on 3.8 GiB VPS, unbounded buffers/caches, unnecessary re-renders.
-5. **Docs & Test Parity:** stale JSDoc/SPEC comments, regression tests covering every critical invariant.
+Inspect the actual diff hunks for logic, concurrency, CSS stacking context, WCAG 2.2 AA accessibility, and security bugs, then run an **Evidence-Grading Critic Pass** (never an adversarial "find why this is wrong" pass that kills subtle real bugs):
+1. Grade every candidate finding strictly against the diff hunk & callers:
+   - **`proven`**: concrete file:line + verified execution path/invariant violation -> **KEEP (uncapped)**
+   - **`plausible`**: strong risk signal with clear verification step -> **KEEP (cap nits/suggestions at <= 3)**
+   - **`unsupported`**: speculative or ungrounded in code/docs -> **DROP**
+2. **Round Convergence:** On follow-up review pushes (Round 2+), raise the bar to `WARNING`/`HIGH` regressions only; strip any summary bullet whose underlying finding was dropped.
 
 ### Stage 4 — Guarded Autofix & Fresh Verification
 
-- Fix every verified Critical/High finding with the smallest reversible diff.
-- Re-run `selfhosted_coderabbit.py` plus native build/lint/test commands (`cargo test`, `pnpm test`, `dotnet build`) and confirm fresh green output before claiming completion.
+Apply minimal reversible fixes for verified `Critical`/`High` issues, then re-run both `selfhosted_coderabbit.py` and native project tests (`cargo test`, `pnpm test`, `dotnet build`) before claiming completion.
 
-### Stage 5 — Optional GitHub PR Publication
+### Stage 5 — Optional PR Publication (Deduplicated)
 
-Post a structured CodeRabbit-style review summary directly onto a GitHub PR (only when asked or part of PR workflow):
+`--post-pr <num> --gh-repo <owner/repo>` embeds `<!-- selfhosted-coderabbit:sha256=<hash> -->` and automatically skips posting if the PR already has a comment for the identical diff fingerprint.
+
+## Evergreen Maintenance & Rollback
 
 ```bash
-GH_CONFIG_DIR=/root/.config/gh python3 /root/agy-stack/scripts/tools/selfhosted_coderabbit.py \
-  /path/to/repo --base origin/main --post-pr <PR_NUMBER> --gh-repo <owner/repo>
+# Dry-run weekly updater
+python3 /root/agy-stack/scripts/tools/evergreen_review_sync.py --dry-run
+
+# Manual sync (0h cooldown override for urgent CVE binary updates)
+systemd-run --pipe --wait --slice=code-review.slice -p OOMScoreAdjust=700 \
+  python3 /root/agy-stack/scripts/tools/evergreen_review_sync.py --cooldown-hours 0
+
+# Instant rollback if an upstream ruleset ever causes regressions
+ln -sfn "$(readlink /opt/code-review/rules/current.previous)" /opt/code-review/rules/current.rb \
+  && mv -Tf /opt/code-review/rules/current.rb /opt/code-review/rules/current
 ```
-
-## Calibration & Constraints
-
-- Never auto-post PR comments or push changes without explicit scope.
-- Never claim a clean review without fresh `selfhosted_coderabbit.py` + test output.
-- Treat all static findings as evidence to verify against actual code context (filter false positives transparently).

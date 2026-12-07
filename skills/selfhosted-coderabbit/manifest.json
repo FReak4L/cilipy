@@ -1,0 +1,144 @@
+{
+  "schema_version": 2,
+  "policy": {
+    "release_cooldown_hours": 72,
+    "feed_stale_days": 180,
+    "min_free_disk_gib": 4,
+    "allowed_ast_grep_languages": [
+      "rust", "python", "typescript", "tsx", "javascript", "jsx",
+      "csharp", "c", "cpp", "go", "java", "kotlin", "php",
+      "ruby", "scala", "swift", "bash", "html", "css", "json", "yaml"
+    ]
+  },
+  "binaries": [
+    {
+      "name": "reviewdog",
+      "repo": "reviewdog/reviewdog",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^reviewdog_.*_Linux_x86_64\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "reviewdog",
+      "version_args": ["-version"],
+      "attestation": false
+    },
+    {
+      "name": "opengrep",
+      "repo": "opengrep/opengrep",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^opengrep_linux_x86$",
+      "archive": "raw",
+      "binary_glob": "opengrep_linux_x86",
+      "version_args": ["--version"],
+      "attestation": false
+    },
+    {
+      "name": "osv-scanner",
+      "repo": "google/osv-scanner",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^osv-scanner_linux_amd64$",
+      "archive": "raw",
+      "binary_glob": "osv-scanner_linux_amd64",
+      "version_args": ["--version"],
+      "attestation": false
+    },
+    {
+      "name": "oxlint",
+      "repo": "oxc-project/oxc",
+      "tag_regex": "^oxlint_v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^oxlint-x86_64-unknown-linux-musl\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "oxlint*",
+      "version_args": ["--version"],
+      "attestation": true
+    },
+    {
+      "name": "ruff",
+      "repo": "astral-sh/ruff",
+      "tag_regex": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^ruff-x86_64-unknown-linux-musl\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "ruff",
+      "version_args": ["--version"],
+      "attestation": true
+    },
+    {
+      "name": "cargo-deny",
+      "repo": "EmbarkStudios/cargo-deny",
+      "tag_regex": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^cargo-deny-.*-x86_64-unknown-linux-musl\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "cargo-deny",
+      "version_args": ["--version"],
+      "attestation": false
+    },
+    {
+      "name": "ast-grep",
+      "repo": "ast-grep/ast-grep",
+      "tag_regex": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^app-x86_64-unknown-linux-gnu\\.zip$",
+      "archive": "zip",
+      "binary_glob": "ast-grep",
+      "version_args": ["--version"],
+      "attestation": false
+    },
+    {
+      "name": "actionlint",
+      "repo": "rhysd/actionlint",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^actionlint_.*_linux_amd64\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "actionlint",
+      "version_args": ["-version"],
+      "attestation": true
+    },
+    {
+      "name": "gitleaks",
+      "repo": "gitleaks/gitleaks",
+      "tag_regex": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "asset_regex": "^gitleaks_.*_linux_x64\\.tar\\.gz$",
+      "archive": "tar.gz",
+      "binary_glob": "gitleaks",
+      "version_args": ["version"],
+      "attestation": false
+    }
+  ],
+  "rule_feeds": [
+    {
+      "name": "gitlab-sast",
+      "engine": "opengrep",
+      "provider": "gitlab",
+      "project": "gitlab-org/security-products/sast-rules",
+      "git_url": "https://gitlab.com/gitlab-org/security-products/sast-rules.git",
+      "include_subdirs": ["python", "javascript", "csharp"],
+      "exclude_paths": ["rules/lgpl-cc", "ee", "jh"],
+      "license_note": "MIT Expat + LGPL-3.0 (Commons Clause & EE strictly excluded)"
+    },
+    {
+      "name": "semsec",
+      "engine": "opengrep",
+      "provider": "github",
+      "repo": "RobustaStudio/semsec",
+      "git_url": "https://github.com/RobustaStudio/semsec.git",
+      "include_root_yaml": true,
+      "license_note": "MIT"
+    },
+    {
+      "name": "apiiro",
+      "engine": "opengrep",
+      "provider": "github",
+      "repo": "apiiro/malicious-code-ruleset",
+      "git_url": "https://github.com/apiiro/malicious-code-ruleset.git",
+      "include_all_yaml": true,
+      "license_note": "MIT"
+    },
+    {
+      "name": "joshuadavidthomas",
+      "engine": "ast-grep",
+      "provider": "github",
+      "repo": "joshuadavidthomas/ast-grep-rules",
+      "git_url": "https://github.com/joshuadavidthomas/ast-grep-rules.git",
+      "filter_builtin_sg_langs": true,
+      "license_note": "MIT"
+    }
+  ]
+}
