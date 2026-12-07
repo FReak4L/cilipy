@@ -143,6 +143,8 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
             return {"name": name, "status": "would-activate", "version": tag}
         chk = run([str(target), *spec["version_args"]], timeout=20)
         if chk.returncode == 0:
+            if hold_file.exists():
+                return {"name": name, "status": "held-rollback", "version": tag}
             _activate_binary_links(name, target, bin_link)
             return {"name": name, "status": "activated", "version": tag}
     if dry_run:
@@ -206,10 +208,13 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
         try:
             shutil.copy2(staged_bin, tmp_target)
             os.chmod(tmp_target, 0o755)  # noqa: S103  # shared CLI binaries in /usr/local/bin require r-x for non-root users
+            if hold_file.exists():
+                return {"name": name, "status": "held-rollback", "version": tag}
             os.replace(tmp_target, target)
-        except BaseException:
+        finally:
             tmp_target.unlink(missing_ok=True)
-            raise
+        if hold_file.exists():
+            return {"name": name, "status": "held-rollback", "version": tag}
         _activate_binary_links(name, target, bin_link)
 
         # Prune older releases keeping latest 2
