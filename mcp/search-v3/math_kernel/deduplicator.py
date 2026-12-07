@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from typing import Literal, TypeVar
 
 from core.constants import DEFAULT_JACCARD_THRESHOLD, DEFAULT_SIMHASH_MAX_HAMMING
 from core.models import DeduplicationStats

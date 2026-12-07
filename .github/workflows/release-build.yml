@@ -94,7 +94,7 @@ jobs:
           tar -czf dist-release/agy-telegram-linux-x86_64.tar.gz -C dist-release agy-telegram
           rm dist-release/agy-telegram
           tar -czf dist-release/cilipy-rules-skills.tar.gz rules skills docs
-          (cd dist-release && sha256sum *.tar.gz > SHA256SUMS.txt)
+          (cd dist-release && sha256sum ./*.tar.gz > SHA256SUMS.txt)
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,7 +1,17 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { delay as delayStyle } from "@/lib/anim";
+
+const emptySubscribe = () => () => {};
+const getNoObserverClient = () => typeof IntersectionObserver === "undefined";
+const getNoObserverServer = () => false;
 
 interface RevealOnScrollProps {
   children: ReactNode;
@@ -20,21 +30,23 @@ export default function RevealOnScroll({
   delay = 0,
 }: RevealOnScrollProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const noObserver = useSyncExternalStore(
+    emptySubscribe,
+    getNoObserverClient,
+    getNoObserverServer
+  );
+  const visible = revealed || noObserver;
 
   useEffect(() => {
+    if (noObserver) return;
     const el = ref.current;
     if (!el) return;
-
-    if (typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
 
     const io = new IntersectionObserver(
       ([entry]) => {
         if (entry.isIntersecting) {
-          setVisible(true);
+          setRevealed(true);
           io.disconnect();
         }
       },
@@ -43,7 +55,7 @@ export default function RevealOnScroll({
 
     io.observe(el);
     return () => io.disconnect();
-  }, []);
+  }, [noObserver]);
 
   return (
     <div

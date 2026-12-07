@@ -10,12 +10,14 @@ import urllib.request
 
 
 def http_req(url, method="GET", headers=None, body=None, timeout=20):
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Unsupported URL scheme: {url!r}")
     hdrs = {"User-Agent": "AGY-MCP-Client/4.0 (StreamableHTTP)"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)  # noqa: S310 - scheme validated above
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme validated above
             return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read().decode("utf-8", errors="replace")

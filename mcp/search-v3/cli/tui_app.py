@@ -10,7 +10,6 @@ import sys
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from cli.tui_ansi import (
     Ansi,
@@ -351,7 +350,7 @@ class SearchV3TUI:
         print(
             render_header(
                 "FAST PROFILE · Step 2/2 · Quick Options",
-                [f"Direct All-Engine (6)", f"Queries: ({total_q})"],
+                ["Direct All-Engine (6)", f"Queries: ({total_q})"],
                 cols=cols,
                 ansi=self.ansi,
             )
@@ -531,7 +530,7 @@ class SearchV3TUI:
                 ["4", "Circuit Breaker & Pagination", f"depth={s.pagination_depth} max={s.max_results_per_query} park={s.engine_park_seconds}s"],
                 ["5", "SearXNG & Google Locale", f"searx={s.searxng_url or 'auto'} hl={cfg.google_hl} gl={cfg.google_gl}"],
                 ["6", "Cache, Katana Crawl & Exports", f"cache={s.enable_cache} crawl={s.enable_crawl} links.txt={cfg.export_links_txt}"],
-                ["L", "Load Saved TOML/YAML Preset", f"workspace/configs/"],
+                ["L", "Load Saved TOML/YAML Preset", "workspace/configs/"],
                 ["P", "Save Current Preset (.toml)", "Reusable config"],
                 ["C", "Preview Equivalent CLI Command", "Copy-pasteable search-v3"],
             ]

@@ -160,8 +160,13 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
                 return {"name": name, "status": "error", "detail": f"binary {spec['binary_glob']} not in tar"}
             staged_bin = matches[0]
         elif kind == "zip":
+            unpack_root = unpack_dir.resolve()
             with zipfile.ZipFile(dl_file, "r") as zf:
-                zf.extractall(unpack_dir)
+                for info in zf.infolist():
+                    dest = (unpack_dir / info.filename).resolve()
+                    if dest != unpack_root and not dest.is_relative_to(unpack_root):
+                        return {"name": name, "status": "blocked", "detail": f"unsafe zip entry {info.filename}"}
+                    zf.extract(info, unpack_dir)
             matches = [p for p in unpack_dir.rglob(spec["binary_glob"]) if p.is_file()]
             if not matches:
                 return {"name": name, "status": "error", "detail": f"binary {spec['binary_glob']} not in zip"}
@@ -169,13 +174,13 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
         else:
             return {"name": name, "status": "error", "detail": f"unknown archive type {kind}"}
 
-        os.chmod(staged_bin, 0o755)
+        os.chmod(staged_bin, 0o700)
         chk = run([str(staged_bin), *spec["version_args"]], timeout=20)
         if chk.returncode != 0:
             return {"name": name, "status": "blocked", "detail": f"canary --version failed: {chk.stderr[:80]}"}
 
         shutil.copy2(staged_bin, target)
-        os.chmod(target, 0o755)
+        os.chmod(target, 0o755)  # noqa: S103  # shared CLI binaries in /usr/local/bin require r-x for non-root users
         atomic_symlink(target, OPT_ROOT / "bin" / name)
         usr_link = Path("/usr/local/bin") / name
         if usr_link.is_symlink() or not usr_link.exists():

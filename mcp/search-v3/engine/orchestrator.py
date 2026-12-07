@@ -22,7 +22,6 @@ from core.exceptions import (
 from core.models import (
     AllEnginesMatrixOutput,
     CrawlResult,
-    DeduplicationStats,
     DomainFrequency,
     EngineMetrics,
     EngineQueryOutcome,
