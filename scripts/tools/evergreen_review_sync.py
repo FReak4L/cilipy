@@ -84,6 +84,14 @@ def atomic_symlink(target: Path, link_path: Path) -> None:
     os.replace(tmp_new, link_path)
 
 
+def _activate_binary_links(name: str, target: Path, bin_link: Path) -> None:
+    (OPT_ROOT / "bin").mkdir(parents=True, exist_ok=True)
+    atomic_symlink(target, bin_link)
+    usr_link = Path("/usr/local/bin") / name
+    if usr_link.is_symlink() or not usr_link.exists():
+        atomic_symlink(bin_link, usr_link)
+
+
 def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dict[str, Any]:
     name = spec["name"]
     repo = spec["repo"]
@@ -122,15 +130,21 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
         return {"name": name, "status": "skipped", "detail": f"no matching release older than {cooldown_hours}h"}
 
     tag, asset, pub_raw = chosen
+    hold_file = OPT_ROOT / "state" / f"{name}.hold"
+    if hold_file.exists():
+        return {"name": name, "status": "held-rollback", "version": tag}
+
     target = OPT_ROOT / "releases" / "bin" / f"{name}-{tag}"
     bin_link = OPT_ROOT / "bin" / name
     if target.is_file() and (target.stat().st_mode & 0o111) == 0o111:
-        if bin_link.is_symlink():
-            resolved_bin = bin_link.resolve()
-            if resolved_bin == target.resolve():
-                return {"name": name, "status": "up-to-date", "version": tag}
-            if resolved_bin.is_file():
-                return {"name": name, "status": "held-rollback", "version": tag}
+        if bin_link.is_symlink() and bin_link.resolve() == target.resolve():
+            return {"name": name, "status": "up-to-date", "version": tag}
+        if dry_run:
+            return {"name": name, "status": "would-activate", "version": tag}
+        chk = run([str(target), *spec["version_args"]], timeout=20)
+        if chk.returncode == 0:
+            _activate_binary_links(name, target, bin_link)
+            return {"name": name, "status": "activated", "version": tag}
     if dry_run:
         return {"name": name, "status": "would-update", "version": tag, "published_at": pub_raw}
 
@@ -196,11 +210,7 @@ def sync_binary(spec: dict[str, Any], cooldown_hours: int, dry_run: bool) -> dic
         except BaseException:
             tmp_target.unlink(missing_ok=True)
             raise
-        (OPT_ROOT / "bin").mkdir(parents=True, exist_ok=True)
-        atomic_symlink(target, bin_link)
-        usr_link = Path("/usr/local/bin") / name
-        if usr_link.is_symlink() or not usr_link.exists():
-            atomic_symlink(bin_link, usr_link)
+        _activate_binary_links(name, target, bin_link)
 
         # Prune older releases keeping latest 2
         old = sorted((OPT_ROOT / "releases" / "bin").glob(f"{name}-*"), key=lambda p: p.stat().st_mtime, reverse=True)
