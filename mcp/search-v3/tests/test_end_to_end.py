@@ -56,8 +56,8 @@ def _synthesize_matching_result(query: str, engine: str, variant_idx: int = 0) -
             _walk(node.operand, not negated)
             return
         if hasattr(node, "left") and hasattr(node, "right"):
-            _walk(getattr(node, "left"), negated)
-            _walk(getattr(node, "right"), negated)
+            _walk(node.left, negated)
+            _walk(node.right, negated)
             return
         if negated:
             return

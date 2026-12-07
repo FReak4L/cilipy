@@ -81,4 +81,7 @@ systemd-run --pipe --wait --slice=code-review.slice -p OOMScoreAdjust=700 \
 # Instant rollback if an upstream ruleset ever causes regressions
 ln -sfn "$(readlink /opt/code-review/rules/current.previous)" /opt/code-review/rules/current.rb \
   && mv -Tf /opt/code-review/rules/current.rb /opt/code-review/rules/current
+
+# Hold a rolled-back binary so weekly sync skips auto-updating it (`touch /opt/code-review/state/<tool>.hold`)
+touch /opt/code-review/state/<tool>.hold
 ```

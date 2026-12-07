@@ -9,6 +9,8 @@ import concurrent.futures
 import json
 import os
 import re
+import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -35,14 +37,21 @@ def parse_pack_name(raw: str) -> str:
     return s.strip("/").split("?")[0]
 
 
+def _require_http_url(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Unsupported URL scheme: {url!r}")
+    return url
+
+
 def tg_api(token: str, method: str, payload: dict) -> dict:
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
+    url = _require_http_url(f"https://api.telegram.org/bot{token}/{method}")
+    req = urllib.request.Request(  # noqa: S310 - scheme validated via _require_http_url
+        url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310 - scheme validated via _require_http_url
         data = json.loads(resp.read().decode("utf-8"))
     if not data.get("ok"):
         raise RuntimeError(f"Telegram API {method} failed: {data}")
@@ -55,8 +64,8 @@ def download_file(token: str, file_id: str, dest: Path) -> bool:
     try:
         finfo = tg_api(token, "getFile", {"file_id": file_id})
         fpath = finfo["file_path"]
-        url = f"https://api.telegram.org/file/bot{token}/{fpath}"
-        with urllib.request.urlopen(url, timeout=20) as r:
+        url = _require_http_url(f"https://api.telegram.org/file/bot{token}/{fpath}")
+        with urllib.request.urlopen(url, timeout=20) as r:  # noqa: S310 - scheme validated via _require_http_url
             dest.write_bytes(r.read())
         return True
     except Exception:
@@ -110,8 +119,8 @@ def render_sheets(pack_name: str, title: str, items: list[dict], icons_dir: Path
                     ix = x0 + (cell_w - ic.width) // 2
                     iy = y0 + 10 + (96 - ic.height) // 2
                     img.paste(ic, (ix, iy), ic)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"warn: skipping icon {icon_path}: {exc}", file=sys.stderr)
             lbl = f"#{idx}"
             bbox = draw.textbbox((0, 0), lbl, font=font)
             tw = bbox[2] - bbox[0]
@@ -127,7 +136,11 @@ def render_sheets(pack_name: str, title: str, items: list[dict], icons_dir: Path
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("pack", help="t.me/addemoji/<name> or pack short name")
-    ap.add_argument("--out-dir", default="/tmp/emoji_extract", help="Output directory")
+    ap.add_argument(
+        "--out-dir",
+        default=str(Path(tempfile.gettempdir()) / "emoji_extract"),
+        help="Output directory",
+    )
     ap.add_argument("--per-sheet", type=int, default=50)
     args = ap.parse_args()
 

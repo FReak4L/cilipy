@@ -53,7 +53,6 @@ child.stdout.on("data", (chunk) => {
   });
   notify("notifications/initialized", {});
 
-  const target = TARGET.replace(/\\/g, "/");
   const r = await send("tools/call", {
     name: "install_skill",
     arguments: {

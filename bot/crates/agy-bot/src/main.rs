@@ -154,8 +154,12 @@ async fn main() -> anyhow::Result<()> {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/opt/agy-telegram/backups/bin"));
-            let report = atomic_self_update(&staged, &exe, &backup_dir)
-                .context("--self-update failed")?;
+            let report = tokio::task::spawn_blocking(move || {
+                atomic_self_update(&staged, &exe, &backup_dir)
+            })
+            .await
+            .context("--self-update blocking task failed")?
+            .context("--self-update failed")?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

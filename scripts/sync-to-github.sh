@@ -40,9 +40,9 @@ rsync -a --delete --exclude='node_modules/' --exclude='dist/' --exclude='data/' 
   --exclude='/web/package.json' --exclude='/web/package-lock.json' \
   "${STACK_ROOT}/mcp/skills-catalog/" "${REPO_DIR}/mcp/skills-catalog/"
 mkdir -p "${REPO_DIR}/mcp/ai-memory" "${REPO_DIR}/scripts/tools"
-for f in stdout-guard.mjs; do
-  [ -f "${STACK_ROOT}/mcp/ai-memory/${f}" ] && cp "${STACK_ROOT}/mcp/ai-memory/${f}" "${REPO_DIR}/mcp/ai-memory/${f}"
-done
+if [ -f "${STACK_ROOT}/mcp/ai-memory/stdout-guard.mjs" ]; then
+  cp "${STACK_ROOT}/mcp/ai-memory/stdout-guard.mjs" "${REPO_DIR}/mcp/ai-memory/stdout-guard.mjs"
+fi
 [ -f "${STACK_ROOT}/config/mcp/agent-browser.json" ] && cp "${STACK_ROOT}/config/mcp/agent-browser.json" "${REPO_DIR}/deploy/agent-browser.json"
 [ -f "${STACK_ROOT}/app/healthcheck.sh" ] && cp "${STACK_ROOT}/app/healthcheck.sh" "${REPO_DIR}/deploy/healthcheck.sh"
 [ -d "${STACK_ROOT}/scripts/tools" ] && rsync -a --delete --exclude='__pycache__/' "${STACK_ROOT}/scripts/tools/" "${REPO_DIR}/scripts/tools/"

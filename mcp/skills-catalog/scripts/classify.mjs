@@ -52,7 +52,7 @@ export const DOMAINS = [
     color: "#06b6d4",
     keywords: [
       /\bdocker\b/i, /\bkubernetes\b/i, /\bk8s\b/i, /\bhelm\b/i,
-      /\bterraform\b/i, /\bansible\b/i, /\bci[\/ -]?cd\b/i,
+      /\bterraform\b/i, /\bansible\b/i, /\bci[/ -]?cd\b/i,
       /\bgithub[- ]actions\b/i, /\bgitlab[- ]ci\b/i, /\bjenkins\b/i,
       /\baws\b/i, /\bgcp\b/i, /\bazure\b/i, /\bcloud\b/i,
       /\bdeploy(ment)?\b/i, /\binfrastructure\b/i, /\bnginx\b/i,
