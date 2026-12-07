@@ -1280,7 +1280,7 @@ async fn read_resource(
             if !can_access_section(&cfg, principal, SectionId::Sessions)
                 || (!principal.is_owner && !principal.allow_root_access)
             {
-                return Err("Permission denied: resource 'agy://sessions/recent' requires enabled owner/root sessions scope".to_string());
+                return Err("Permission denied: resource 'agy://sessions/recent' requires owner/root enabled sessions scope".to_string());
             }
             let val = rt.section_env.host.list_sessions(10);
             Ok(("application/json", serde_json::to_string_pretty(&val).unwrap_or_default()))

@@ -395,20 +395,14 @@ fn moli_ssrf_args_and_envs(is_owner: bool) -> (Vec<String>, Vec<(&'static str, S
     }
 }
 
-fn base_chrome_hardening_args(is_owner: bool) -> String {
-    if is_owner {
-        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP 169.254.169.254 ~NOTFOUND".to_string()
-    } else {
-        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP 169.254.169.254 ~NOTFOUND,MAP localhost ~NOTFOUND,MAP *.localhost ~NOTFOUND,MAP *.local ~NOTFOUND,MAP *.internal ~NOTFOUND".to_string()
-    }
-}
-
-fn host_pin_chrome_args(host: &str, ip: IpAddr, is_owner: bool) -> String {
+fn host_pin_chrome_args(host: &str, ip: IpAddr) -> String {
     let ip_fmt = match ip {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => format!("[{v6}]"),
     };
-    format!("{},MAP {host} {ip_fmt}", base_chrome_hardening_args(is_owner))
+    format!(
+        "--disable-dev-shm-usage,--no-sandbox,--disable-gpu,--disable-extensions,--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP 169.254.169.254 ~NOTFOUND,MAP {host} {ip_fmt}"
+    )
 }
 
 fn principal_browser_prefix(principal: &AuthenticatedPrincipal) -> String {
@@ -431,17 +425,10 @@ fn non_owner_session_locks() -> &'static dashmap::DashMap<String, std::sync::Arc
 }
 
 fn session_mutex_for(session: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    let map = non_owner_session_locks();
-    if map.len() > 256 {
-        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
-    }
-    map.entry(session.to_string())
+    non_owner_session_locks()
+        .entry(session.to_string())
         .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
         .clone()
-}
-
-fn prune_session_mutex_if_idle(session: &str) {
-    non_owner_session_locks().remove_if(session, |_, v| std::sync::Arc::strong_count(v) <= 1);
 }
 
 fn non_owner_ephemeral_profile_dir(state_dir: &Path, session: &str) -> PathBuf {
@@ -687,45 +674,6 @@ fn write_confined_file_no_follow(
     std::fs::write(resolved, bytes).map_err(|e| format!("Failed to save screenshot: {e}"))
 }
 
-const MAX_BROWSER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BROWSER_STDERR_BYTES: usize = 256 * 1024;
-
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    let mut overflowed = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if out.len() < max_bytes {
-            let take = n.min(max_bytes - out.len());
-            out.extend_from_slice(&chunk[..take]);
-            if take < n {
-                overflowed = true;
-            }
-        } else {
-            overflowed = true;
-        }
-    }
-    Ok((out, overflowed))
-}
-
-struct DrainAbortGuard(Vec<tokio::task::AbortHandle>);
-
-impl Drop for DrainAbortGuard {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
-    }
-}
-
 async fn run_cmd_bounded(
     bin: &str,
     args: &[String],
@@ -734,7 +682,6 @@ async fn run_cmd_bounded(
 ) -> std::result::Result<Vec<u8>, String> {
     let mut cmd = Command::new(bin);
     agy_ext::exec_backend::scrub_command_env(&mut cmd);
-    agy_ext::mcp_client::configure_new_session(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -743,84 +690,24 @@ async fn run_cmd_bounded(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn '{bin}': {e}"))?;
-    let mut pg_guard = agy_ext::mcp_client::ProcessGroupGuard::new(child.id());
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let mut stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(r) => read_pipe_capped(r, MAX_BROWSER_STDOUT_BYTES).await,
-            None => Ok((Vec::new(), false)),
-        }
-    });
-    let mut stderr_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(r) => read_pipe_capped(r, MAX_BROWSER_STDERR_BYTES).await,
-            None => Ok((Vec::new(), false)),
-        }
-    });
-    let _drain_guard = DrainAbortGuard(vec![
-        stdout_task.abort_handle(),
-        stderr_task.abort_handle(),
-    ]);
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-        Ok(res) => {
-            // Disarm IMMEDIATELY after reaping so a reused PGID can never be signaled
-            // while draining stdout/stderr pipes.
-            pg_guard.disarm();
-            res.map_err(|e| format!("Browser execution failed: {e}"))?
-        }
-        Err(_) => {
-            drop(pg_guard);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(format!("Browser command timed out after {timeout_secs}s"));
-        }
-    };
-
-    let (stdout, stdout_overflowed) = match tokio::time::timeout_at(deadline, &mut stdout_task).await {
-        Ok(res) => res
-            .map_err(|e| format!("Browser stdout task failed: {e}"))?
-            .map_err(|e| format!("Browser stdout read failed: {e}"))?,
-        Err(_) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(format!("Browser stdout drain timed out after {timeout_secs}s"));
-        }
-    };
-    let (stderr, _stderr_overflowed) = match tokio::time::timeout_at(deadline, &mut stderr_task).await {
-        Ok(res) => res
-            .map_err(|e| format!("Browser stderr task failed: {e}"))?
-            .map_err(|e| format!("Browser stderr read failed: {e}"))?,
-        Err(_) => {
-            stderr_task.abort();
-            return Err(format!("Browser stderr drain timed out after {timeout_secs}s"));
-        }
-    };
-
-    if !status.success() {
-        let stderr_s = String::from_utf8_lossy(&stderr);
-        let stdout_s = String::from_utf8_lossy(&stdout);
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| format!("Browser command timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("Browser execution failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         return Err(format!(
             "Command failed (exit {:?}): {} {}",
-            status.code(),
-            stderr_s.trim(),
-            stdout_s.trim()
+            out.status.code(),
+            stderr.trim(),
+            stdout.trim()
         ));
     }
-    if stdout_overflowed {
-        return Err(format!(
-            "Browser output exceeded maximum allowed size ({MAX_BROWSER_STDOUT_BYTES} bytes)"
-        ));
-    }
-    Ok(stdout)
+    Ok(out.stdout)
 }
 
 fn moli_bin() -> String {
@@ -987,15 +874,11 @@ pub async fn call_browser_tool(
                 }
             }
             let mut cmd_args = vec!["--session".to_string(), session.clone()];
-            cmd_args.push("--args".to_string());
             if host.parse::<IpAddr>().is_err() {
                 if let Some(ip) = pinned_ip {
-                    cmd_args.push(host_pin_chrome_args(&host, ip, principal.is_owner));
-                } else {
-                    cmd_args.push(base_chrome_hardening_args(principal.is_owner));
+                    cmd_args.push("--args".to_string());
+                    cmd_args.push(host_pin_chrome_args(&host, ip));
                 }
-            } else {
-                cmd_args.push(base_chrome_hardening_args(principal.is_owner));
             }
             if let Some(prof) = args.get("profile").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                 let p_name = scoped_browser_ident(principal, prof, "default");
@@ -1238,10 +1121,6 @@ pub async fn call_browser_tool(
                             state_dir, &session,
                         ));
                     }
-                    drop(_session_guard);
-                    if !principal.is_owner {
-                        prune_session_mutex_if_idle(&session);
-                    }
                     Ok(json!({"closed": true, "output": String::from_utf8_lossy(&out).trim()}))
                 }
                 "close_all" => {
@@ -1258,7 +1137,6 @@ pub async fn call_browser_tool(
                     )
                     .await?;
                     pinned_session_hosts().clear();
-                    non_owner_session_locks().retain(|_, v| std::sync::Arc::strong_count(v) > 1);
                     Ok(json!({"closed_all": true, "output": String::from_utf8_lossy(&out).trim()}))
                 }
                 "list_profiles" => {
@@ -1374,14 +1252,10 @@ mod tests {
         let guest_sess = scoped_browser_ident(&guest_p, "default", "default");
         assert_ne!(guest_sess, "default");
         assert!(guest_sess.ends_with("-default"));
-        let pin_args = host_pin_chrome_args("example.com", "93.184.216.34".parse().unwrap(), false);
+        let pin_args = host_pin_chrome_args("example.com", "93.184.216.34".parse().unwrap());
         assert!(pin_args.contains("MAP metadata.google.internal ~NOTFOUND"));
         assert!(pin_args.contains("MAP 169.254.169.254 ~NOTFOUND"));
-        assert!(pin_args.contains("MAP localhost ~NOTFOUND"));
         assert!(pin_args.contains("MAP example.com 93.184.216.34"));
-        let ip_args = base_chrome_hardening_args(false);
-        assert!(ip_args.contains("MAP 169.254.169.254 ~NOTFOUND"));
-        assert!(ip_args.contains("MAP localhost ~NOTFOUND"));
 
         // CodeRabbit Round 2 regression: ephemeral session profiles live in a separate directory tree
         // (`browser_ephemeral_profiles`) so explicit profiles ending in `-ephemeral` never collide.

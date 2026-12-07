@@ -43,14 +43,9 @@ Skip any step = lying, not verifying
 | Linter clean | Linter output: 0 errors | Partial check, extrapolation |
 | Build succeeds | Build command: exit 0 | Linter passing, logs look good |
 | Bug fixed | Test original symptom: passes | Code changed, assumed fixed |
-| Regression test works | F2P->P2P cycle verified (fails before fix, passes after) | Test passes once without proving failure |
-| Agent completed | VCS diff + fresh verification shows changes | Agent reports "success" |
+| Regression test works | Red-green cycle verified | Test passes once |
+| Agent completed | VCS diff shows changes | Agent reports "success" |
 | Requirements met | Line-by-line checklist | Tests passing |
-| Runner unavailable | Report exact `UNVERIFIED` gap + strongest check run | Claiming "passed" without running |
-
-## Anti-Reward-Hacking & Constrained Environments
-- **Never game verification:** Do NOT delete/skip tests, weaken assertions, loosen lint flags, or mock the code under test just to get exit 0.
-- **No false passes under constraints:** If a build/test tool is missing or blocked by sandbox/network limits, run the strongest local check available (e.g., syntax/type/lint check) and report status explicitly as `PARTIALLY VERIFIED / UNVERIFIED` with the exact missing check.
 
 ## Red Flags - STOP
 

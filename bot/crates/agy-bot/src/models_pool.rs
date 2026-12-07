@@ -65,8 +65,13 @@ pub fn is_stale(state_dir: &Path, account_id: &str) -> bool {
     age_secs(state_dir, account_id).is_none_or(|a| a > MODELS_MAX_AGE_SECS)
 }
 
+/// Run `agy models` as `account` and persist the list. Returns the fresh list. The cached
+/// list is kept if the command fails or prints nothing.
+pub async fn refresh(cfg: &Config, account: &Account) -> Vec<ModelInfo> {
+    refresh_with_proxy(cfg, account, None).await
+}
+
 /// Run `agy models` as `account`, optionally routed through its sticky egress proxy URL.
-/// The cached list is kept if the command fails or prints nothing.
 pub async fn refresh_with_proxy(
     cfg: &Config,
     account: &Account,
@@ -121,15 +126,11 @@ pub async fn refresh_with_proxy(
     }
 }
 
-/// The cached list, refreshed through `proxy_url` (if provided) when missing.
-pub async fn ensure_with_proxy(
-    cfg: &Config,
-    account: &Account,
-    proxy_url: Option<&str>,
-) -> Vec<ModelInfo> {
+/// The cached list, refreshed first when it is missing.
+pub async fn ensure(cfg: &Config, account: &Account) -> Vec<ModelInfo> {
     let cur = load(&cfg.state_dir, &account.id);
     if cur.is_empty() {
-        return refresh_with_proxy(cfg, account, proxy_url).await;
+        return refresh(cfg, account).await;
     }
     cur
 }

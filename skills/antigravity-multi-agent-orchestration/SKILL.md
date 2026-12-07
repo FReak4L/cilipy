@@ -27,14 +27,6 @@ or when the plan itself is still unclear (frame and plan first). Default to `inv
 | Complex | 3–4 | 3 specialized analysts/writers + 1 verifier | Compact Q+context briefs only (anti-anchoring) |
 | Very Complex | 4–5 | Max 4 writers + 1 dedicated verifier/integrator | Disk-backed `.parallel/<run>/board.md` state |
 
-### Team Sizing & Preset Matrix
-| Complexity | Size | Preset Composition | Tool Isolation |
-|---|---|---|---|
-| Simple | 1–2 | 1 implementer + 1 verifier | `readonly:true` for reviewers/researchers |
-| Moderate | 2–3 | 2–3 disjoint domain reviewers (or 2 writers + 1 verifier) | Disjoint `owns` globs; auto-worktree on overlap |
-| Complex | 3–4 | 3 specialized analysts/writers + 1 verifier | Compact Q+context briefs only (anti-anchoring) |
-| Very Complex | 4–5 | Max 4 writers + 1 dedicated verifier/integrator | Disk-backed `.parallel/<run>/board.md` state |
-
 ## 2. Parallel vs sequential
 - **Parallel:** read-only research/review/debug angles; implementation with disjoint file ownership
   or isolated workspaces (swarm `branch` workspace / git worktrees).

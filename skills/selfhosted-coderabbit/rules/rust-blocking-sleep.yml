@@ -1,0 +1,8 @@
+id: cilipy-rust-blocking-sleep
+language: rust
+severity: warning
+message: Avoid `std::thread::sleep` in async Rust services; use `tokio::time::sleep` so executor worker threads are never blocked.
+rule:
+  any:
+    - pattern: std::thread::sleep($$$ARGS)
+    - pattern: thread::sleep($$$ARGS)
