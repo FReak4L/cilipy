@@ -903,50 +903,7 @@ pub async fn pack_to_markdown(opts: &PackOptions) -> Result<PackResult, String> 
             None => ("(root)".to_string(), rel.clone()),
         };
         let lang = lang_for_path(fpath);
-        // Check metadata size BEFORE reading so oversized binaries/archives never allocate RAM.
-        let meta_len = match std::fs::metadata(fpath) {
-            Ok(m) => m.len() as usize,
-            Err(_) => {
-                skipped_files += 1;
-                entries.push(FileEntry {
-                    rel_path: rel,
-                    folder,
-                    name,
-                    lang,
-                    bytes_len: 0,
-                    lines_len: 0,
-                    status: "unreadable",
-                    content: None,
-                    symbols: Vec::new(),
-                });
-                continue;
-            }
-        };
-        if meta_len > opts.max_file_bytes {
-            total_bytes += meta_len;
-            skipped_files += 1;
-            entries.push(FileEntry {
-                rel_path: rel,
-                folder,
-                name,
-                lang,
-                bytes_len: meta_len,
-                lines_len: 0,
-                status: "skipped (exceeds max_file_bytes)",
-                content: None,
-                symbols: Vec::new(),
-            });
-            continue;
-        }
-        // Cap read to max_file_bytes + 1 so a concurrently growing file cannot OOM.
-        let read_res = std::fs::File::open(fpath).and_then(|f| {
-            use std::io::Read;
-            let mut buf = Vec::with_capacity(meta_len.min(opts.max_file_bytes));
-            f.take((opts.max_file_bytes as u64).saturating_add(1))
-                .read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-        let bytes = match read_res {
+        let bytes = match std::fs::read(fpath) {
             Ok(b) => b,
             Err(_) => {
                 skipped_files += 1;
@@ -1329,6 +1286,7 @@ fn looks_like_file_path(cand: &str) -> bool {
 }
 
 fn extract_heading_path(trimmed: &str) -> Option<String> {
+    // 1. Backticked heading: ### `src/main.rs` (optional note)
     if let Some(re) = heading_file_re() {
         if let Some(cap) = re.captures(trimmed) {
             if let Some(m) = cap.get(1) {
@@ -1339,8 +1297,8 @@ fn extract_heading_path(trimmed: &str) -> Option<String> {
             }
         }
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("#### ")
+    // 2. Unbackticked heading: ### src/main.rs or #### Cargo.toml
+    if let Some(rest) = trimmed.strip_prefix("#### ")
         .or_else(|| trimmed.strip_prefix("### "))
         .or_else(|| trimmed.strip_prefix("## "))
     {
@@ -1353,6 +1311,7 @@ fn extract_heading_path(trimmed: &str) -> Option<String> {
             return Some(first.to_string());
         }
     }
+    // 3. Standalone bold path: **`src/main.rs`** or **src/main.rs**:
     let no_colon = trimmed.trim_end_matches(':').trim();
     if no_colon.len() > 4 && no_colon.starts_with("**") && no_colon.ends_with("**") {
         let inner = no_colon[2..no_colon.len() - 2].trim().trim_matches('`').trim();
@@ -1360,6 +1319,7 @@ fn extract_heading_path(trimmed: &str) -> Option<String> {
             return Some(inner.to_string());
         }
     }
+    // 4. Explicit label line: File: `src/main.rs` or Path: src/main.rs
     let lower = trimmed.to_ascii_lowercase();
     for prefix in ["file:", "path:", "filepath:", "filename:"] {
         if lower.starts_with(prefix) {
@@ -1372,7 +1332,8 @@ fn extract_heading_path(trimmed: &str) -> Option<String> {
     None
 }
 
-/// Split fence info string into tokens while preserving spaces inside `"..."` / `'...'` values.
+/// Split fence info string into tokens while preserving spaces inside `"..."` / `'...'` values
+/// (e.g. `python file="src/my tool.py"` -> `["python", "file=\"src/my tool.py\""]`).
 fn split_fence_info_tokens(info: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -1417,6 +1378,9 @@ fn split_fence_info_tokens(info: &str) -> Vec<String> {
     tokens
 }
 
+/// Strip a complete matching quote pair (`"..."`, `'...'`, or `` `...` ``) from `raw`.
+/// Returns `Some((inner, was_quoted))` or `None` if `raw` begins with an unclosed quote
+/// (so truncated quoted paths never override a valid heading path).
 fn strip_balanced_path_quotes(raw: &str) -> Option<(&str, bool)> {
     let t = raw.trim();
     for q in ['"', '\'', '`'] {
@@ -1432,6 +1396,7 @@ fn extract_fence_inline_path(info: &str) -> Option<String> {
         return None;
     }
     let tokens = split_fence_info_tokens(info);
+    // 1. Explicit key=value attribute: file=src/main.rs, path="src/my tool.py", filename=Cargo.toml
     for tok in &tokens {
         if let Some((k, v)) = tok.split_once('=') {
             if matches!(
@@ -1447,6 +1412,7 @@ fn extract_fence_inline_path(info: &str) -> Option<String> {
             }
         }
     }
+    // 2. lang:path in first token (e.g. python:app.py, python:"pkg/my tool.py") — ignore `edition:2021`
     if let Some(first) = tokens.first() {
         if let Some((lang, p)) = first.split_once(':') {
             if let Some((clean_p, quoted)) = strip_balanced_path_quotes(p) {
@@ -1460,6 +1426,7 @@ fn extract_fence_inline_path(info: &str) -> Option<String> {
             }
         }
     }
+    // 3. Second token (e.g. ```rust src/main.rs) — ignore flags like `no_run`, `edition:2021`, `title=...`
     if let Some(second) = tokens.get(1) {
         if let Some((clean, quoted)) = strip_balanced_path_quotes(second) {
             if !clean.contains(':') && looks_like_file_path_inner(clean, quoted) {
@@ -1486,6 +1453,7 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
         let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = line.trim();
 
+        // Check for opening CommonMark code fence (<=3 leading spaces, 3+ backticks or tildes)
         if leading_spaces <= 3 {
             let after_indent = &line[leading_spaces..];
             let fence_char = after_indent.as_bytes().first().copied();
@@ -1493,6 +1461,7 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
                 let fc = fence_char.unwrap();
                 let fence_len = after_indent.bytes().take_while(|&b| b == fc).count();
                 let info = after_indent[fence_len..].trim();
+                // CommonMark rule: backtick fence info strings cannot contain backticks
                 let valid_fence = fence_len >= 3 && (fc == b'~' || !info.contains('`'));
                 if valid_fence {
                     let inline_path = extract_fence_inline_path(info);
@@ -1518,6 +1487,7 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
 
                     let chosen_path = inline_path.or_else(|| pending_heading_path.take());
                     if let Some(path) = chosen_path {
+                        // Skip non-file tree/error preview blocks
                         if info != "text" || path.contains('.') || path.contains('/') {
                             let mut raw = body_lines.join("\n");
                             raw.push('\n');
@@ -1531,6 +1501,7 @@ pub fn parse_markdown_files(markdown: &str) -> Vec<(String, String)> {
             }
         }
 
+        // Check for flexible file heading/label before a code block
         if let Some(cand) = extract_heading_path(trimmed) {
             pending_heading_path = Some(cand);
             i += 1;
@@ -2393,11 +2364,13 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z1:
 
     #[test]
     fn resilient_markdown_parser_and_fence_safety() {
+        // Dynamic safe_fence scales past 5 backticks for nested Markdown bundles
         let nested_six = "`````\ninner\n`````";
         assert_eq!(safe_fence(nested_six), "``````");
         assert_eq!(format_gfm_code_cell("find . | xargs php -l"), "`find . \\| xargs php -l`");
         assert_eq!(format_gfm_code_cell("echo `hi`"), "`` echo `hi` ``");
 
+        // BOM + CRLF + tilde fences + flexible headings + ignore rust edition:2021 + preserve numeric pipe tables
         let md = concat!(
             "\u{feff}",
             "### src/app.rs\r\n",
@@ -2445,17 +2418,21 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z1:
             ("pkg/indented.py".to_string(), "value = 1\n  nested = 2\n".to_string()),
             "opening fence indentation must be stripped per CommonMark"
         );
+        // Unquoted apostrophe inside path must not swallow subsequent attributes
         assert_eq!(
             extract_fence_inline_path("python file=pkg/it's.py linenos=true"),
             Some("pkg/it's.py".to_string())
         );
+        // Quoted path immediately after language-prefix colon must preserve spaces
         assert_eq!(
             extract_fence_inline_path("python:\"pkg/my tool.py\""),
             Some("pkg/my tool.py".to_string())
         );
+        // Unclosed quote after colon must NOT return a truncated inline path (falls back to heading)
         let unclosed_md = "### src/original.py\n```python:\"pkg/my tool.py\nx = 2\n```\n";
+        let unclosed_parsed = parse_markdown_files(unclosed_md);
         assert_eq!(
-            parse_markdown_files(unclosed_md),
+            unclosed_parsed,
             vec![("src/original.py".to_string(), "x = 2\n".to_string())]
         );
     }

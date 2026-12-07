@@ -9,10 +9,7 @@ description: Use when encountering any bug, test failure, or unexpected behavior
 
 **Core principle:** ALWAYS find root cause before attempting fixes. Symptom fixes are failure.
 
-## Contract
-- **Entry:** Reproducible bug, test failure, crash, or unexpected behavior (with raw error/stderr output).
-- **Exit:** Verified root cause + failing reproduction test (F2P) + minimal fix + passing regression suite (P2P).
-- **Next:** Load `verification-before-completion` before claiming fixed; after **2** failed attempts load `loop-escape`; after **3** failed attempts trigger `ARCH_STOP` (challenge architecture before attempt #4); for multiple plausible causes across modules load `parallel-debugging`.
+**Violating the letter of this process is violating the spirit of debugging.**
 
 ## The Iron Law
 
@@ -172,23 +169,31 @@ You MUST complete each phase before proceeding to the next.
 
 **Fix the root cause, not the symptom:**
 
-1. **Create Failing Test Case (F2P)**
-   - Simplest possible reproduction (automated test preferred; minimal script if no test runner exists)
-   - MUST fail before the fix and pass after (F2P -> P2P); never weaken assertions to go green
+1. **Create Failing Test Case**
+   - Simplest possible reproduction
+   - Automated test if possible
+   - One-off test script if no framework
+   - MUST have before fixing
+   - Use the `superpowers:test-driven-development` skill for writing proper failing tests
 
 2. **Implement Single Fix**
    - Address the root cause identified
-   - ONE change at a time (`code-change-protocol`); create a checkpoint before risky edits (`git_ops(checkpoint)`)
-   - No "while I'm here" improvements or bundled refactoring
+   - ONE change at a time
+   - No "while I'm here" improvements
+   - No bundled refactoring
 
-3. **Verify Fix (P2P)**
-   - Run the reproduction test AND existing regression tests
-   - Load `verification-before-completion` before claiming fixed
+3. **Verify Fix**
+   - Test passes now?
+   - No other tests broken?
+   - Issue actually resolved?
+   - Use the `superpowers:verification-before-completion` skill before claiming success
 
-4. **If Fix Doesn't Work (Loop & Architecture Gates)**
-   - STOP and inspect raw stderr/output
-   - **After 2 failed attempts:** STOP repeating — load `loop-escape`, switch hypothesis or roll back (`undo_edit` / `git_ops(restore_checkpoint)`)
-   - **After 3 failed attempts (`ARCH_STOP`):** STOP symptom patches and question the architecture (step 5 below) before attempt #4
+4. **If Fix Doesn't Work**
+   - STOP
+   - Count: How many fixes have you tried?
+   - If < 3: Return to Phase 1, re-analyze with new information
+   - **If ≥ 3: STOP and question the architecture (step 5 below)**
+   - DON'T attempt Fix #4 without architectural discussion
 
 5. **If 3+ Fixes Failed: Question Architecture**
 

@@ -270,6 +270,7 @@ impl TaskTracker {
                         .to_string();
                 };
                 let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+                // Pre-register all explicit IDs first to detect duplicates and avoid collisions with auto IDs.
                 for item in arr.iter().take(30) {
                     let title = item.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
                     if title.is_empty() {
@@ -981,6 +982,11 @@ pub async fn run_git_ops(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("openhands-checkpoint");
+            // Pure read-only Git plumbing checkpoint executed from the repository root so
+            // untracked enumeration and index insertion share one path coordinate system:
+            // captures HEAD + live index + working tree + untracked files into a standard
+            // 3-parent Git stash object via a temporary index file, NEVER mutating the live
+            // working tree or index, and never racing on refs/stash.
             format!(
                 "set -e; \
                  repo_top=\"$(git rev-parse --show-toplevel)\"; \
@@ -1209,6 +1215,7 @@ mod tests {
         let rem = tt.handle_command(&json!({ "command": "remove", "id": "T2" }));
         assert!(!rem.contains("`T2`"), "got: {rem}");
         assert_eq!(tt.counts(), (1, 1));
+        // Duplicate explicit IDs in plan must be rejected without clobbering current plan
         let dup_plan = tt.handle_command(&json!({
             "command": "plan",
             "task_list": [
@@ -1218,6 +1225,7 @@ mod tests {
         }));
         assert!(dup_plan.contains("duplicate task id"), "got: {dup_plan}");
         assert_eq!(tt.counts(), (1, 1));
+        // Mixed explicit T2 + auto ID must generate T1 (no collision with T2)
         let mixed = tt.handle_command(&json!({
             "command": "plan",
             "task_list": [
@@ -1246,6 +1254,7 @@ mod tests {
         run(&["add", "app.txt"]);
         run(&["commit", "-q", "-m", "init"]);
 
+        // Stage one tracked file, modify another unstaged, and add an untracked file
         std::fs::write(dir.path().join("staged.txt"), "s1\n").unwrap();
         run(&["add", "staged.txt"]);
         std::fs::write(dir.path().join("app.txt"), "v2\n").unwrap();
@@ -1261,12 +1270,29 @@ mod tests {
         )
         .await;
         assert!(cp_out.contains("working tree & index untouched"), "got: {cp_out}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v2\n");
-        assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "untracked\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("app.txt")).unwrap(),
+            "v2\n",
+            "checkpoint must NOT wipe modified tracked file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(),
+            "untracked\n",
+            "checkpoint must NOT wipe untracked file"
+        );
 
-        let list_out = run_git_ops("list_checkpoints", &json!({}), dir.path(), dir.path(), true, true).await;
+        let list_out = run_git_ops(
+            "list_checkpoints",
+            &json!({}),
+            dir.path(),
+            dir.path(),
+            true,
+            true,
+        )
+        .await;
         assert!(list_out.contains("before-refactor"), "got: {list_out}");
 
+        // CWE-862 guard: restore_checkpoint MUST require can_exec=true
         let denied = run_git_ops(
             "restore_checkpoint",
             &json!({ "ref": "stash@{0}" }),
@@ -1278,6 +1304,7 @@ mod tests {
         .await;
         assert!(denied.contains("Permission denied"), "got: {denied}");
 
+        // Reject shell injection in restore_checkpoint ref
         let bad_ref = run_git_ops(
             "restore_checkpoint",
             &json!({ "ref": "stash@{0}; id" }),
@@ -1289,6 +1316,7 @@ mod tests {
         .await;
         assert!(bad_ref.contains("invalid checkpoint ref"), "got: {bad_ref}");
 
+        // Reset tracked, staged, and untracked changes, then restore_checkpoint and verify BOTH files AND staged index
         run(&["reset", "--hard", "HEAD", "-q"]);
         let _ = std::fs::remove_file(dir.path().join("scratch.txt"));
         let rest_out = run_git_ops(
@@ -1302,13 +1330,20 @@ mod tests {
         .await;
         assert!(!rest_out.contains("Error:"), "got: {rest_out}");
         assert_eq!(std::fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v2\n");
-        assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "untracked\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(),
+            "untracked\n"
+        );
         let cached_diff = std::process::Command::new("git")
             .args(["diff", "--cached", "--name-only"])
             .current_dir(dir.path())
             .output()
             .unwrap();
-        assert!(String::from_utf8_lossy(&cached_diff.stdout).contains("staged.txt"));
+        assert!(
+            String::from_utf8_lossy(&cached_diff.stdout).contains("staged.txt"),
+            "restore_checkpoint must preserve staged index: {:?}",
+            String::from_utf8_lossy(&cached_diff.stdout)
+        );
 
         // Checkpoint called from a subdirectory MUST still capture root-level untracked files
         let subdir = dir.path().join("src");
@@ -1342,9 +1377,10 @@ mod tests {
             "root-untracked\n"
         );
 
+        // Non-git directory MUST fail checkpoint instead of claiming clean workspace
         let non_git = TempDir::new().unwrap();
         let ng_out = run_git_ops("checkpoint", &json!({}), non_git.path(), non_git.path(), true, true).await;
-        assert!(!ng_out.contains("No local changes"), "got: {ng_out}");
+        assert!(!ng_out.contains("No local changes"), "non-git dir must not report clean: {ng_out}");
     }
 
     #[test]
@@ -1357,11 +1393,14 @@ mod tests {
         std::fs::write(&direct, "A0\n").unwrap();
 
         let hist = EditHistory::new();
+        // Edit 1 via aliased path (A0 -> A1)
         hist.record_before_write(&aliased);
         std::fs::write(&direct, "A1\n").unwrap();
+        // Edit 2 via canonical path (A1 -> A2)
         hist.record_prior_bytes(&direct, b"A1\n".to_vec());
         std::fs::write(&direct, "A2\n").unwrap();
 
+        // Undo via aliased path must pop A1 (NOT A0!), then second undo restores A0
         assert!(hist.undo_last(&aliased).is_ok());
         assert_eq!(std::fs::read_to_string(&direct).unwrap(), "A1\n");
         assert!(hist.undo_last(&direct).is_ok());

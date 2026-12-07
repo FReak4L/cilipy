@@ -1,0 +1,6 @@
+id: cilipy-rust-dbg-macro
+language: rust
+severity: warning
+message: Remove `dbg!` macro before merging to avoid leaking sensitive runtime values to stderr.
+rule:
+  pattern: dbg!($$$ARGS)

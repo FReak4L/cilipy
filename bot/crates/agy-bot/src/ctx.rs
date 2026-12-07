@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1579,7 +1580,26 @@ fn read_ram_pct() -> Option<u64> {
 }
 
 fn read_disk_pct(path: &Path) -> u64 {
-    agy_ext::statvfs_used_pct(path).unwrap_or(0)
+    let target = if path.exists() { path } else { Path::new("/") };
+    let Ok(out) = Command::new("stat")
+        .args(["-f", "-c", "%b %a"])
+        .arg(target)
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut parts = txt.split_whitespace();
+    let total = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let avail = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    if total == 0 {
+        return 0;
+    }
+    let used = total.saturating_sub(avail);
+    ((used as f64 * 100.0 / total as f64).round() as i64).clamp(0, 100) as u64
 }
 
 #[cfg(test)]

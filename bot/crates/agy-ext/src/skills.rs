@@ -1817,6 +1817,7 @@ for raw in sys.stdin:
         assert!(meta2.is_empty());
         assert_eq!(body2, "");
     }
+
     #[test]
     fn parse_skill_frontmatter_handles_yaml_edge_cases_and_case_insensitive_lookup() {
         // Trailing spaces on delimiter, `...` terminator, `---` inside indented block scalar,

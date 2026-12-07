@@ -2559,7 +2559,7 @@ impl JobManager {
                     return Ok(());
                 }
             }
-            let mut acct: Option<Account> = match pool.as_ref() {
+            let acct: Option<Account> = match pool.as_ref() {
                 Some(p) => {
                     let mut picked = pinned_account
                         .as_deref()
@@ -2791,7 +2791,7 @@ impl JobManager {
             }
             // The account must offer the user's model; otherwise release the global execution slot
             // while waiting up to 600s for the user's pick so peer owners are never starved!
-            if let (Some(_), Some(a)) = (pool.as_ref(), acct.as_mut()) {
+            if let (Some(_), Some(a)) = (pool.as_ref(), acct.as_ref()) {
                 if is_agy {
                     let ent = Arc::clone(&active_entry);
                     let stop = move || ent.stop_requested.load(Ordering::SeqCst);
@@ -2804,10 +2804,6 @@ impl JobManager {
                             }
                         });
                     if may_pause_for_pick {
-                        // Release BOTH `inflight` and `global_permit` before waiting up to 600s
-                        // for human model selection so we neither starve the account nor invert
-                        // the `global_permit -> inflight` lock order when re-acquiring.
-                        drop(inflight.take());
                         drop(global_permit.take());
                     }
                     let decision = self
@@ -2833,70 +2829,6 @@ impl JobManager {
                             None => {
                                 if let Some(mid) = status_msg_id {
                                     let _ = self.client.delete_message(req.chat_id, mid).await;
-                                }
-                                return Ok(());
-                            }
-                        }
-                    }
-                    // Re-acquire `inflight` for the EXACT selected account `a.id` AFTER `global_permit`
-                    // (strict `global_permit -> inflight` lock ordering). Wait right here until `a.id`
-                    // frees up or the user stops/cancels — never switching accounts, losing `decision`,
-                    // or consuming an engine attempt.
-                    if inflight.is_none() && !matches!(decision, ModelDecision::Cancelled(_)) {
-                        if let Some(ref p) = pool {
-                            let re_deadline = tokio::time::Instant::now()
-                                + Duration::from_secs(45);
-                            let mut re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
-                                self.account_proxy_allowed(cand)
-                            });
-                            while re_picked.is_none()
-                                && tokio::time::Instant::now() < re_deadline
-                                && !active_entry.stop_requested.load(Ordering::SeqCst)
-                                && p.breaker_status().is_none()
-                            {
-                                let notified = self.account_freed.notified();
-                                tokio::pin!(notified);
-                                tokio::select! {
-                                    _ = &mut notified => {}
-                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                                    _ = cancel_rx.changed() => {
-                                        if active_entry.stop_requested.load(Ordering::SeqCst) {
-                                            break;
-                                        }
-                                    }
-                                }
-                                re_picked = p.pick_pinned_begin_with_filter(&a.id, &tried, |cand| {
-                                    self.account_proxy_allowed(cand)
-                                });
-                            }
-                            if let Some(fresh_a) = re_picked {
-                                *a = fresh_a;
-                                inflight = Some(InFlightGuard(
-                                    Arc::clone(p),
-                                    a.id.clone(),
-                                    Arc::clone(&self.account_freed),
-                                ));
-                            } else {
-                                if let Some(prev) = last.take() {
-                                    extra_notes.push(self.pool_exhausted_note(p));
-                                    break prev;
-                                }
-                                if let Some(mid) = status_msg_id {
-                                    let _ = self.client.delete_message(req.chat_id, mid).await;
-                                }
-                                if !active_entry.stop_requested.load(Ordering::SeqCst) {
-                                    let note = format!(
-                                        "⚠️ <b>Account unavailable</b> · <code>{}</code> became busy or unavailable after model selection. Please retry.",
-                                        esc(&self.account_public_name(req.uid, a))
-                                    );
-                                    let _ = self
-                                        .render
-                                        .send_html_simple(
-                                            req.chat_id,
-                                            &note,
-                                            Some(self.answer_kb_for(req.uid)),
-                                        )
-                                        .await;
                                 }
                                 return Ok(());
                             }

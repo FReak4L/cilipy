@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
 use crate::exec_backend::{run_exec_command, ExecOptions};
@@ -267,9 +267,6 @@ pub struct CodeExecRequest<'a> {
     pub timeout_secs: u64,
 }
 
-const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
-const RPC_READ_TIMEOUT_SECS: u64 = 15;
-
 async fn handle_rpc_client(
     stream: tokio::net::UnixStream,
     dispatcher: RpcToolDispatcher,
@@ -277,55 +274,38 @@ async fn handle_rpc_client(
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut raw_buf = Vec::new();
-    let (n, truncated) = match tokio::time::timeout(
-        Duration::from_secs(RPC_READ_TIMEOUT_SECS),
-        crate::mcp_client::read_bounded_line(&mut reader, &mut raw_buf, MAX_RPC_LINE_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) | Err(_) => return,
-    };
-    if n == 0 {
+    let mut line = String::new();
+    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
         return;
     }
-    let resp = if truncated {
-        json!({
-            "ok": false,
-            "output": format!("Error: RPC request exceeded max size ({MAX_RPC_LINE_BYTES} bytes)")
-        })
-    } else {
-        let line = String::from_utf8_lossy(&raw_buf);
-        match serde_json::from_str::<Value>(line.trim()) {
-            Ok(req) => {
-                let tool = req
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
-                if !ALLOWED_RPC_TOOLS.contains(&tool.as_str()) {
+    let resp = match serde_json::from_str::<Value>(line.trim()) {
+        Ok(req) => {
+            let tool = req
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+            if !ALLOWED_RPC_TOOLS.contains(&tool.as_str()) {
+                json!({
+                    "ok": false,
+                    "output": format!("Error: tool '{tool}' is not permitted over execute_code RPC")
+                })
+            } else {
+                let prev = call_counter.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_RPC_CALLS_PER_RUN {
                     json!({
                         "ok": false,
-                        "output": format!("Error: tool '{tool}' is not permitted over execute_code RPC")
+                        "output": format!("Error: execute_code RPC call budget exceeded (max {MAX_RPC_CALLS_PER_RUN} calls)")
                     })
                 } else {
-                    let prev = call_counter.fetch_add(1, Ordering::SeqCst);
-                    if prev >= MAX_RPC_CALLS_PER_RUN {
-                        json!({
-                            "ok": false,
-                            "output": format!("Error: execute_code RPC call budget exceeded (max {MAX_RPC_CALLS_PER_RUN} calls)")
-                        })
-                    } else {
-                        let out = dispatcher(tool, args).await;
-                        json!({ "ok": true, "output": out })
-                    }
+                    let out = dispatcher(tool, args).await;
+                    json!({ "ok": true, "output": out })
                 }
             }
-            Err(e) => json!({ "ok": false, "output": format!("Invalid RPC JSON: {e}") }),
         }
+        Err(e) => json!({ "ok": false, "output": format!("Invalid RPC JSON: {e}") }),
     };
 
     if let Ok(mut bytes) = serde_json::to_vec(&resp) {
@@ -372,39 +352,12 @@ pub async fn run_execute_code(
     let counter_srv = Arc::clone(&call_counter);
     let disp_srv = Arc::clone(&dispatcher);
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_task = tokio::spawn(async move {
-        let mut clients = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _addr)) => {
-                            while clients.try_join_next().is_some() {}
-                            let d = Arc::clone(&disp_srv);
-                            let c = Arc::clone(&counter_srv);
-                            clients.spawn(handle_rpc_client(stream, d, c));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
+        while let Ok((stream, _addr)) = listener.accept().await {
+            let d = Arc::clone(&disp_srv);
+            let c = Arc::clone(&counter_srv);
+            tokio::spawn(handle_rpc_client(stream, d, c));
         }
-        // Give already-dispatched RPC calls (e.g. atomic `multi_edit` commit/rollback)
-        // a brief bounded grace window to finish cleanly before aborting stalled readers.
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !clients.is_empty() {
-            let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(rem, clients.join_next()).await.is_err() {
-                break;
-            }
-        }
-        clients.abort_all();
-        while clients.join_next().await.is_some() {}
     });
 
     // When running inside bubblewrap (non-root OR network-isolated), bind the ephemeral rpc_dir
@@ -453,8 +406,8 @@ pub async fn run_execute_code(
             let canon_cwd =
                 std::fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf());
             if canon_cwd == Path::new("/") || canon_cwd.starts_with("/run/agy-rpc") {
-                let _ = shutdown_tx.send(());
-                let _ = tokio::time::timeout(Duration::from_millis(250), srv_task).await;
+                srv_task.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), srv_task).await;
                 return format!(
                     "[execute_code | error] refusing to bind conflicting sandbox cwd `{}`",
                     canon_cwd.display()
@@ -471,8 +424,8 @@ pub async fn run_execute_code(
     }
 
     let outcome = run_exec_command(&exec_opts).await;
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(3), srv_task).await;
+    srv_task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(100), srv_task).await;
 
     let rpc_calls = call_counter.load(Ordering::SeqCst).min(MAX_RPC_CALLS_PER_RUN);
     format!(
